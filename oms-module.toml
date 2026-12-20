@@ -1,0 +1,47 @@
+manifest_schema_version = "0.1.0"
+module_id = "oms/provider-azure"
+publisher_id = "pub-oms-dev"
+module_package_version = "0.1.0"
+rust_sdk_version = "0.1.0"
+target_triple = "x86_64-unknown-linux-gnu"
+transport = "static_rust"
+trust_class = "trusted_static"
+description = "Azure OpenAI Responses API provider (Slot 1, brokered HTTP, API-key/Entra bearer isolation, deployment routing)"
+
+[[interfaces]]
+slot = "provider"
+version_range = "^0.1.0"
+protocol_range = "^0.1.0"
+negotiated_features = [
+    "streaming_sse",
+    "json_fallback",
+    "parallel_tool_calls",
+    "continuation_fallback",
+    "replay_attachments",
+    "azure_deployment_routing",
+    "entra_bearer_auth",
+]
+
+[[interfaces.capabilities]]
+cap = "network_connect"
+origin = "https://openai.azure.com"
+protocol = "https"
+redirect_policy = { mode = "deny_all" }
+
+[[interfaces.capabilities]]
+cap = "network_connect"
+origin = "https://models.inference.ai.azure.com"
+protocol = "https"
+redirect_policy = { mode = "deny_all" }
+
+[[interfaces.capabilities]]
+cap = "secret_use"
+secret_handle = "azure-openai-api-key"
+destination_origin = "https://openai.azure.com"
+operation = "http_header_auth"
+
+[[interfaces.capabilities]]
+cap = "secret_use"
+secret_handle = "azure-entra-bearer"
+destination_origin = "https://openai.azure.com"
+operation = "http_bearer_auth"
