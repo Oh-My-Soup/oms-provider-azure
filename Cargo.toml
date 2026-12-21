@@ -3,8 +3,9 @@ name = "oms-provider-azure"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.100.1"
-license = "MIT OR Apache-2.0"
-description = "Azure OpenAI Responses API provider (OMS v2 Slot 1, RFC-0001 v5)"
+license = "MIT"
+repository = "https://github.com/Oh-My-Soup/oms-provider-azure"
+description = "Azure OpenAI Responses API provider for OMS"
 
 [dependencies]
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
