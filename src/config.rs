@@ -29,17 +29,47 @@ pub const PROVIDER_VERSION: &str = "0.1.0";
 /// API family tag embedded in [`ReplayCompatibilityKey`].
 pub const AZURE_OPENAI_RESPONSES_API_FAMILY: &str = "azure_openai_responses";
 
-/// Default model compatibility class for [`ReplayCompatibilityKey`].
+/// Default prefix of the model compatibility class in [`ReplayCompatibilityKey`]. The
+/// [`model_family`] of the deployment follows it.
 pub const DEFAULT_COMPAT_CLASS: &str = "azure-openai-responses-v1";
 
 /// Default request/response encoding revision for [`ReplayCompatibilityKey`].
 pub const DEFAULT_ENCODING_REV: &str = "responses-v1";
 
-/// Default per-request HTTP timeout in milliseconds.
+/// Default limit in milliseconds for the response headers and for each pause in the response body.
 pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 
 /// Default ephemeral continuation TTL in milliseconds (1 hour).
 pub const DEFAULT_CONTINUATION_TTL_MS: u64 = 3_600_000;
+
+/// Family of a deployment for [`ReplayCompatibilityKey`]: its name without the date of a model
+/// snapshot, such as `gpt-5.4` for `gpt-5.4-2026-03-05`.
+///
+/// Deployments with different names are different families, because encrypted reasoning of one
+/// model need not be readable for another.
+pub fn model_family(deployment_name: &str) -> String {
+    const SNAPSHOT_DATE: &[u8] = b"-dddd-dd-dd";
+
+    let mut family = deployment_name.trim().to_ascii_lowercase();
+    if let Some((name, date)) = family
+        .len()
+        .checked_sub(SNAPSHOT_DATE.len())
+        .and_then(|start| family.split_at_checked(start))
+    {
+        let is_date = date.bytes().zip(SNAPSHOT_DATE).all(|(byte, shape)| {
+            if *shape == b'd' {
+                byte.is_ascii_digit()
+            } else {
+                byte == *shape
+            }
+        });
+        if is_date && !name.is_empty() {
+            let family_len = name.len();
+            family.truncate(family_len);
+        }
+    }
+    family
+}
 
 /// Parse an Azure `OpenAI` deployment-name map string (`model_a=dep_a,model_b=dep_b`),
 /// trimming whitespace and skipping empty or malformed entries cleanly.
@@ -195,7 +225,8 @@ pub struct AzureOpenAiResponsesConfig {
     /// Brokered auth scheme (`api-key` header vs Entra ID `Authorization: Bearer`).
     #[serde(default)]
     pub auth_kind: AzureAuthKind,
-    /// Model compatibility class scoped into [`ReplayCompatibilityKey`].
+    /// Prefix of the model compatibility class in [`ReplayCompatibilityKey`]. The
+    /// [`model_family`] of the deployment follows it.
     pub compat_class: String,
     /// Encoding revision scoped into [`ReplayCompatibilityKey`].
     pub encoding_rev: String,
@@ -218,7 +249,7 @@ pub struct AzureOpenAiResponsesConfig {
     /// Defaults to [`RedirectPolicy::DenyAll`] (fail closed per B5).
     #[serde(default)]
     pub redirect_policy: RedirectPolicy,
-    /// Request timeout in milliseconds passed to the HTTP broker.
+    /// Limit in milliseconds for the response headers and for each pause in the response body.
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
     /// Optional TTL in milliseconds for ephemeral [`oms_contracts::Continuation`] handles.
@@ -459,8 +490,13 @@ impl AzureOpenAiResponsesConfig {
     }
 
     /// Derive the full [`ReplayCompatibilityKey`] scoping durable `ReplayAttachment`s
-    /// and ephemeral `Continuation` validity (RFC-0001 §4.4 Slot 1).
+    /// and ephemeral `Continuation` validity (RFC-0001 §4.4 Slot 1), for the default model.
     pub fn compatibility_key(&self) -> ReplayCompatibilityKey {
+        self.compatibility_key_for(&self.model)
+    }
+
+    /// The [`ReplayCompatibilityKey`] of requests to `model`, which depends on its deployment.
+    pub fn compatibility_key_for(&self, model: &str) -> ReplayCompatibilityKey {
         let endpoint = resolve_azure_endpoint(self).map_or_else(
             |_| {
                 self.azure_base_url
@@ -475,7 +511,11 @@ impl AzureOpenAiResponsesConfig {
             api_family: AZURE_OPENAI_RESPONSES_API_FAMILY.to_owned(),
             endpoint,
             account_scope: self.account_affinity.clone(),
-            model_compat_class: self.compat_class.clone(),
+            model_compat_class: format!(
+                "{}/{}",
+                self.compat_class,
+                model_family(&resolve_deployment_name(self, model))
+            ),
             encoding_rev: self.encoding_rev.clone(),
         }
     }

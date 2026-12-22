@@ -9,41 +9,58 @@
 //!   drop `previous_response_id` and cleanly encode full canonical history + frozen prompt
 //!   contributions with zero duplicated native input and zero plaintext downgrade of
 //!   signed/encrypted reasoning payloads.
+//! - Full history has the stored encrypted reasoning items of the same account and deployment
+//!   family, as the text that the API returned.
+//! - Prompt contributions other than system instructions, such as memory, have the user role.
 //! - `"model"` is routed through [`crate::resolve_deployment_name`].
 //! - Host-owned `function_call_output` items are emitted strictly in canonical call order
 //!   correlated by native [`oms_contracts::ProviderCallId`].
+//! - Full history can have calls of a provider without native IDs, after a provider switch. Such a
+//!   call and its result get the same derived ID, only in the request (see
+//!   [`full_history_call_ids`]). A continuation never has one.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use oms_contracts::{
     CanonicalMessage, ConnectionEpoch, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId,
-    MessageRole, ProviderCallId, ProviderRequestPlan, ReplayCompatibilityKey, ToolCallSpec,
-    ToolDescriptor, ToolResultBlock,
+    MessageRole, ProviderCallId, ProviderRequestPlan, ReplayCompatibilityKey, ToolDescriptor,
+    ToolResultBlock,
 };
 pub use oms_provider_support::encode_tool_outcome;
 use oms_provider_support::{
-    MissingNativeCallId, collect_contributions, extract_host_call_order, join_instructions,
-    order_tool_results,
+    MissingNativeCallId, extract_host_call_order, full_history_call_ids, has_native_call_ids,
+    join_instructions, native_call_ids, order_tool_results, resolve_request_contributions,
+    turn_local_position,
 };
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
 
+use self::input_items::{AssistantSegment, InputItems, serialize_body};
 use crate::{
     config::{
         AzureOpenAiResponsesConfig, PROVIDER_MODULE_ID, resolve_azure_endpoint,
         resolve_deployment_name,
     },
     error::{AzureError, MalformedCorrelationKind, scrub_error_label},
+    replay::{ReplayPayloadStore, load_reasoning_items},
 };
 
+mod input_items;
+
+/// Value of `include` that asks for encrypted reasoning.
+const INCLUDE_ENCRYPTED_REASONING: &str = "reasoning.encrypted_content";
+
 /// Options controlling request encoding (time, connection epoch fencing, forced fallback,
-/// and frozen contribution lookup).
+/// frozen contribution lookup, and replay of encrypted reasoning).
 pub struct EncodeOptions<'a> {
     pub now_unix_ms: u64,
     pub expected_connection_epoch: Option<ConnectionEpoch>,
     pub contribution_resolver: Option<&'a dyn ContributionResolver>,
     /// Forces full-history canonical fallback (used on Scenario 12 reactive 404 retry).
     pub force_full_history_fallback: bool,
+    /// Store with the encrypted reasoning items. Without it, the request neither asks for them nor
+    /// has any.
+    pub replay_store: Option<&'a dyn ReplayPayloadStore>,
 }
 
 impl<'a> EncodeOptions<'a> {
@@ -53,6 +70,7 @@ impl<'a> EncodeOptions<'a> {
             expected_connection_epoch: None,
             contribution_resolver: None,
             force_full_history_fallback: false,
+            replay_store: None,
         }
     }
 
@@ -71,6 +89,11 @@ impl<'a> EncodeOptions<'a> {
 
     pub const fn with_force_full_history_fallback(mut self, force: bool) -> Self {
         self.force_full_history_fallback = force;
+        self
+    }
+
+    pub const fn with_replay_store(mut self, store: &'a dyn ReplayPayloadStore) -> Self {
+        self.replay_store = Some(store);
         self
     }
 }
@@ -92,11 +115,14 @@ pub enum FallbackReason {
     Expired,
     ServerRejectedContinuation,
     ConnectionEpochMismatch,
+    /// The continuation does not say which contributions the server has.
+    UnknownContributions,
     AcknowledgedPrefixMismatch,
     ProjectionDigestMismatch,
     IncompatibleReplayAttachment,
     EmptyDelta,
     StaleTurnLag,
+    MissingNativeCallId,
 }
 
 /// Output of [`encode_azure_responses_request`] / [`encode_azure_responses_request_with_options`].
@@ -108,6 +134,8 @@ pub struct EncodedResponsesRequest {
     pub deployment_name: String,
     /// Serialized Azure `OpenAI` Responses JSON request body.
     pub body: Value,
+    /// Exact JSON text of the encrypted reasoning items in `body["input"]`, by index.
+    pub verbatim_input: BTreeMap<usize, String>,
     /// Whether incremental continuation or full canonical fallback was selected.
     pub strategy: RequestReplayStrategy,
     /// Projection digest covering ALL messages currently in `plan.messages`, used
@@ -117,6 +145,22 @@ pub struct EncodedResponsesRequest {
     pub covered_entries: Vec<u64>,
     /// Compatibility key scoping this projection.
     pub compatibility_key: ReplayCompatibilityKey,
+    /// Injection IDs of the contributions that the server has after this request, for
+    /// `Continuation::delivered_injection_ids`.
+    pub delivered_injection_ids: BTreeSet<String>,
+}
+
+impl EncodedResponsesRequest {
+    /// The bytes to send: `body`, with the exact text of the `verbatim_input` items.
+    pub fn body_bytes(&self) -> Result<Vec<u8>, AzureError> {
+        serialize_body(&self.body, &self.verbatim_input)
+            .map_err(|error| AzureError::Json(error.to_string()))
+    }
+
+    /// Whether the request asks for encrypted reasoning or contains some.
+    pub(crate) fn uses_encrypted_reasoning(&self) -> bool {
+        self.body.get("include").is_some() || !self.verbatim_input.is_empty()
+    }
 }
 
 /// Resolve the effective logical model name for a request plan (`plan.model` falls back to `config.model`).
@@ -151,7 +195,7 @@ pub fn compute_projection_digest(
     oms_provider_support::compute_projection_digest(
         plan,
         covered_entries,
-        &config.compatibility_key(),
+        &config.compatibility_key_for(effective_model(config, plan)),
         [
             ("deployment_name", json!(deployment_name)),
             ("instructions_override", json!(config.instructions_override)),
@@ -185,24 +229,9 @@ pub fn encode_azure_responses_request_with_options(
     let endpoint_url = resolve_azure_endpoint(config)?.to_string();
     let deployment_name = resolve_deployment_name(config, effective_model(config, plan));
 
-    let compat_key = config.compatibility_key();
+    let compat_key = config.compatibility_key_for(effective_model(config, plan));
     let covered_entries: Vec<u64> = plan.messages.iter().map(|msg| msg.entry_id).collect();
     let next_projection_digest = compute_projection_digest(config, plan, &covered_entries);
-
-    // Build global lookup of host-owned LogicalCallId -> ProviderCallId across the entire
-    // canonical transcript so tool results always correlate strictly by native ProviderCallId.
-    let mut call_id_by_logical: HashMap<LogicalCallId, ProviderCallId> = HashMap::new();
-    for msg in &plan.messages {
-        for block in &msg.content {
-            if let ContentBlock::ToolCall(spec) = block {
-                if spec.execution_owner == ExecutionOwner::Host {
-                    if let Some(ref native_id) = spec.provider_call_id {
-                        call_id_by_logical.insert(spec.logical_call_id, native_id.clone());
-                    }
-                }
-            }
-        }
-    }
 
     // Decide Valid Continuation Mode vs Canonical Full-History Fallback Mode (Scenario 12).
     let continuation_decision = if options.force_full_history_fallback {
@@ -224,6 +253,14 @@ pub fn encode_azure_responses_request_with_options(
         ),
     };
 
+    // Global lookup of host-owned LogicalCallId -> ProviderCallId across the entire canonical
+    // transcript, so that tool results always correlate with their call.
+    let call_id_by_logical = if strategy == RequestReplayStrategy::Continuation {
+        native_call_ids(&plan.messages)
+    } else {
+        full_history_call_ids(&plan.messages)?
+    };
+
     // Collect injection IDs already embedded inside canonical messages so we NEVER duplicate them.
     let mut embedded_injection_ids: HashSet<&str> = HashSet::new();
     for msg in &plan.messages {
@@ -233,57 +270,70 @@ pub fn encode_azure_responses_request_with_options(
     }
 
     // Deterministically order & deduplicate non-embedded frozen prompt contributions.
-    let (system_contributions, developer_contributions) = collect_contributions(
+    let delivered_injection_ids = plan
+        .continuation
+        .as_ref()
+        .filter(|_| strategy == RequestReplayStrategy::Continuation)
+        .and_then(|continuation| continuation.delivered_injection_ids.as_ref());
+    let contributions = resolve_request_contributions(
         plan,
         &embedded_injection_ids,
         options.contribution_resolver,
-        matches!(strategy, RequestReplayStrategy::Continuation),
-    );
+        delivered_injection_ids,
+    )?;
 
     let instructions = join_instructions(
         config.instructions_override.as_deref(),
-        &system_contributions,
+        &contributions.system,
     );
 
-    // Seed canonical tool-call ordering from the assistant message immediately preceding `delta_start`.
-    let initial_expected_calls = if delta_start > 0 {
-        plan.messages
-            .get(delta_start - 1)
-            .filter(|msg| msg.role == MessageRole::Assistant)
-            .map_or_default(extract_host_call_order)
-    } else {
-        Vec::new()
+    // The server has the reasoning of the turns before a continuation.
+    let reasoning_items = match options.replay_store {
+        Some(store) if strategy != RequestReplayStrategy::Continuation => {
+            load_reasoning_items(plan, &compat_key, store)
+        }
+        _ => HashMap::new(),
     };
 
-    let mut input_items: Vec<Value> = Vec::new();
-
-    for contribution_text in developer_contributions {
-        if !contribution_text.is_empty() {
-            input_items.push(json!({
-                "type": "message",
-                "role": "developer",
-                "content": [{ "type": "input_text", "text": contribution_text }],
-            }));
-        }
+    // Contributions other than system instructions are data from modules such as memory, so they
+    // do not get the authority of the system or developer role (RFC-0001 §4.4 Slot 2). Turn-local
+    // ones go after the earlier exchanges, next to the user message of the turn.
+    let mut input = InputItems::default();
+    for text in &contributions.prefix {
+        input.push_user_text(text);
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "delta_start is 0 or an index `evaluate_continuation` bounded by the message count"
-    )]
-    let slice = &plan.messages[delta_start..];
+    // Only the delta in Continuation Mode, and the full history in Fallback Mode.
+    let (known, new) = plan
+        .messages
+        .split_at_checked(delta_start)
+        .unwrap_or((&[], &plan.messages));
+    let (earlier, current) = new
+        .split_at_checked(turn_local_position(new))
+        .unwrap_or((new, &[]));
     encode_message_slice(
-        slice,
+        earlier,
         &call_id_by_logical,
-        initial_expected_calls,
-        &mut input_items,
+        last_call_order(known),
+        &reasoning_items,
+        &mut input,
+    )?;
+    for text in &contributions.turn_local {
+        input.push_user_text(text);
+    }
+    encode_message_slice(
+        current,
+        &call_id_by_logical,
+        last_call_order(earlier),
+        &reasoning_items,
+        &mut input,
     )?;
 
     // Build Azure OpenAI Responses request body.
     let mut body = Map::new();
     body.insert("model".to_owned(), Value::String(deployment_name.clone()));
     body.insert("stream".to_owned(), Value::Bool(config.stream));
-    body.insert("input".to_owned(), Value::Array(input_items));
+    body.insert("input".to_owned(), Value::Array(input.items));
 
     if let Some(instr) = instructions {
         body.insert("instructions".to_owned(), Value::String(instr));
@@ -312,6 +362,10 @@ pub fn encode_azure_responses_request_with_options(
             );
         }
         body.insert("reasoning".to_owned(), Value::Object(reasoning));
+        // Models without reasoning reject this field.
+        if options.replay_store.is_some() {
+            body.insert("include".to_owned(), json!([INCLUDE_ENCRYPTED_REASONING]));
+        }
     }
     if let Some(tier) = config.service_tier {
         body.insert(
@@ -334,10 +388,12 @@ pub fn encode_azure_responses_request_with_options(
         endpoint_url,
         deployment_name,
         body: Value::Object(body),
+        verbatim_input: input.verbatim,
         strategy,
         next_projection_digest,
         covered_entries,
         compatibility_key: compat_key,
+        delivered_injection_ids: contributions.delivered_injection_ids,
     })
 }
 
@@ -363,6 +419,10 @@ fn evaluate_continuation(
         if options.now_unix_ms >= expires_at {
             return Err(FallbackReason::Expired);
         }
+    }
+
+    if cont.delivered_injection_ids.is_none() {
+        return Err(FallbackReason::UnknownContributions);
     }
 
     if let Some(expected_epoch) = options.expected_connection_epoch {
@@ -426,6 +486,10 @@ fn evaluate_continuation(
         return Err(FallbackReason::StaleTurnLag);
     }
 
+    if !has_native_call_ids(delta, &native_call_ids(&plan.messages)) {
+        return Err(FallbackReason::MissingNativeCallId);
+    }
+
     Ok((prev_id.to_owned(), delta_start))
 }
 
@@ -440,11 +504,21 @@ pub fn encode_tool_descriptor(desc: &ToolDescriptor) -> Value {
     })
 }
 
+/// Call order of the last assistant message. Results in the messages that follow must have it, also
+/// when the server has that message.
+fn last_call_order(messages: &[CanonicalMessage]) -> Vec<(LogicalCallId, Option<ProviderCallId>)> {
+    messages
+        .iter()
+        .rfind(|message| message.role == MessageRole::Assistant)
+        .map_or_default(extract_host_call_order)
+}
+
 fn encode_message_slice(
     messages: &[CanonicalMessage],
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
     mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>)>,
-    out_items: &mut Vec<Value>,
+    reasoning_items: &HashMap<String, String>,
+    input: &mut InputItems,
 ) -> Result<(), AzureError> {
     let mut idx = 0;
     while let Some(msg) = messages.get(idx) {
@@ -504,7 +578,7 @@ fn encode_message_slice(
                 }
 
                 if !content_parts.is_empty() {
-                    out_items.push(json!({
+                    input.items.push(json!({
                         "type": "message",
                         "role": role_str,
                         "content": content_parts,
@@ -515,7 +589,7 @@ fn encode_message_slice(
                         &inline_tool_results,
                         call_id_by_logical,
                         &expected_call_order,
-                        out_items,
+                        &mut input.items,
                     )?;
                 }
                 idx += 1;
@@ -523,33 +597,31 @@ fn encode_message_slice(
 
             MessageRole::Assistant => {
                 expected_call_order = extract_host_call_order(msg);
-                let mut text_parts: Vec<Value> = Vec::new();
-                let mut function_calls: Vec<&ToolCallSpec> = Vec::new();
+                let mut segment = AssistantSegment::default();
 
                 for block in &msg.content {
-                    #[expect(
-                        clippy::match_same_arms,
-                        reason = "reasoning is dropped by its own security rule, not with other blocks"
-                    )]
                     match block {
-                        ContentBlock::Text { text } if !text.is_empty() => {
-                            text_parts.push(json!({ "type": "output_text", "text": text }));
-                        }
-                        ContentBlock::Text { .. } => {}
-                        ContentBlock::Reasoning { .. } => {
+                        ContentBlock::Text { text } if !text.is_empty() => segment.push_text(text),
+                        ContentBlock::Reasoning { signature, .. } => {
                             // RFC-0001 §4.4 Slot 1 & Scenario 12:
                             // Never serialize encrypted/signed reasoning payloads as plain text!
+                            // Only the stored item with this signature is sent.
+                            if let Some(item_json) = signature
+                                .as_ref()
+                                .and_then(|signature| reasoning_items.get(signature))
+                            {
+                                segment.push_reasoning(item_json, input)?;
+                            }
                         }
                         ContentBlock::ToolCall(spec) => {
                             if spec.execution_owner == ExecutionOwner::Host {
-                                function_calls.push(spec);
+                                segment.push_function_call(spec, call_id_by_logical)?;
+                            } else {
+                                segment.skip_output();
                             }
                         }
                         ContentBlock::Redacted { reason, .. } => {
-                            text_parts.push(json!({
-                                "type": "output_text",
-                                "text": format!("[redacted: {reason}]"),
-                            }));
+                            segment.push_text(&format!("[redacted: {reason}]"));
                         }
                         ContentBlock::ArtifactRef {
                             blob_ref,
@@ -557,50 +629,15 @@ fn encode_message_slice(
                             label,
                         } => {
                             let display_label = label.as_deref().unwrap_or(blob_ref.as_str());
-                            text_parts.push(json!({
-                                "type": "output_text",
-                                "text": format!("[artifact: {display_label} ({media_type})]"),
-                            }));
+                            segment
+                                .push_text(&format!("[artifact: {display_label} ({media_type})]"));
                         }
-                        ContentBlock::ImageRef { .. } | ContentBlock::ToolResult(_) => {}
-                    };
+                        ContentBlock::Text { .. }
+                        | ContentBlock::ImageRef { .. }
+                        | ContentBlock::ToolResult(_) => {}
+                    }
                 }
-
-                if !text_parts.is_empty() {
-                    out_items.push(json!({
-                        "type": "message",
-                        "role": "assistant",
-                        "content": text_parts,
-                    }));
-                }
-
-                for spec in function_calls {
-                    let native_call_id = spec
-                        .provider_call_id
-                        .as_ref()
-                        .map(|id| id.as_str().trim())
-                        .filter(|text| !text.is_empty())
-                        .ok_or_else(|| AzureError::MalformedNativeCorrelation {
-                            kind: MalformedCorrelationKind::MissingOrEmptyCallId,
-                            logical_call_ids: vec![spec.logical_call_id],
-                            native_call_id: None,
-                            detail: format!(
-                                "cannot replay host tool call `{}` ({}) without native ProviderCallId",
-                                scrub_error_label(&spec.tool_name),
-                                spec.logical_call_id
-                            ),
-                        })?;
-
-                    let arguments_str = serde_json::to_string(&spec.arguments_json)
-                        .map_err(|err| AzureError::Json(err.to_string()))?;
-
-                    out_items.push(json!({
-                        "type": "function_call",
-                        "call_id": native_call_id,
-                        "name": spec.tool_name,
-                        "arguments": arguments_str,
-                    }));
-                }
+                segment.write_to(input)?;
 
                 idx += 1;
             }
@@ -622,7 +659,7 @@ fn encode_message_slice(
                     &grouped_results,
                     call_id_by_logical,
                     &expected_call_order,
-                    out_items,
+                    &mut input.items,
                 )?;
                 expected_call_order.clear();
             }

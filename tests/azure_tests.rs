@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
 
@@ -826,22 +826,24 @@ async fn test_3_scenario_12_continuation_404_and_local_expiry_clean_fallback() {
     assert_eq!(attempt_cont["input"].as_array().unwrap().len(), 1);
 
     // Attempt 3 cleanly dropped `previous_response_id` and sent exact full canonical history
-    // (1 user message + 1 function_call + 1 function_call_output = 3 items, ZERO duplicates,
-    // ZERO plaintext downgrade of `ENC_OPAQUE_BLOB` or `Private thought`!).
+    // (1 user message + 1 encrypted reasoning item + 1 function_call + 1 function_call_output
+    // = 4 items, ZERO duplicates). The reasoning is only in its own item, never in a message.
     let attempt_fallback: Value = serde_json::from_slice(&reqs[2].body).unwrap();
     assert!(attempt_fallback.get("previous_response_id").is_none());
     let fb_input = attempt_fallback["input"].as_array().unwrap();
-    assert_eq!(fb_input.len(), 3);
+    assert_eq!(fb_input.len(), 4);
     assert_eq!(fb_input[0]["type"], "message");
     assert_eq!(fb_input[0]["role"], "user");
-    assert_eq!(fb_input[1]["type"], "function_call");
-    assert_eq!(fb_input[1]["call_id"], "call_s12_01");
-    assert_eq!(fb_input[2]["type"], "function_call_output");
+    assert_eq!(fb_input[2]["type"], "function_call");
     assert_eq!(fb_input[2]["call_id"], "call_s12_01");
+    assert_eq!(fb_input[3]["type"], "function_call_output");
+    assert_eq!(fb_input[3]["call_id"], "call_s12_01");
 
-    let fb_json_str = serde_json::to_string(&attempt_fallback).unwrap();
-    assert!(!fb_json_str.contains("ENC_OPAQUE_BLOB"));
-    assert!(!fb_json_str.contains("Private thought"));
+    let reasoning_item = r#"{"id":"rs_01","type":"reasoning","summary":[{"text":"Private thought"}],"encrypted_content":"ENC_OPAQUE_BLOB"}"#;
+    let fb_body = String::from_utf8(reqs[2].body.clone()).unwrap();
+    assert_eq!(fb_body.matches(reasoning_item).count(), 1);
+    assert_eq!(fb_body.matches("ENC_OPAQUE_BLOB").count(), 1);
+    assert_eq!(fb_body.matches("Private thought").count(), 1);
 
     // Also verify pre-flight Scenario 12 fallback when TTL expires OR projection_digest mismatches!
     let encoded_expired =
@@ -889,6 +891,7 @@ async fn test_4_b4_duplicate_and_missing_native_call_id_rejected_fail_closed() {
         covered_entries: vec![1],
         base_projection_digest: ContentDigest::sha256_of(b"b4-plan"),
         compatibility_key: cfg.compatibility_key(),
+        delivered_injection_ids: BTreeSet::new(),
         now_unix_ms: 1_700_400_000_000,
         continuation_ttl_ms: Some(60_000),
     };
@@ -1123,6 +1126,7 @@ async fn test_6_utf8_multibyte_split_across_sse_chunks_lossless() {
         covered_entries: vec![1],
         base_projection_digest: ContentDigest::sha256_of(b"utf8-plan"),
         compatibility_key: cfg.compatibility_key(),
+        delivered_injection_ids: BTreeSet::new(),
         now_unix_ms: 1_700_500_000_000,
         continuation_ttl_ms: None,
     };
@@ -1428,6 +1432,7 @@ async fn test_8_projection_constraints_and_six_identity_separation() {
         covered_entries: vec![1, 2, 3, 4],
         base_projection_digest: ContentDigest::sha256_of(b"proj"),
         compatibility_key: cfg.compatibility_key(),
+        delivered_injection_ids: BTreeSet::new(),
         now_unix_ms: 1_700_600_000_000,
         continuation_ttl_ms: Some(30_000),
     };
@@ -1513,6 +1518,7 @@ fn canned_ctx() -> ParseContext {
         covered_entries: vec![1],
         base_projection_digest: ContentDigest::sha256_of(b"base"),
         compatibility_key: canned_config().compatibility_key(),
+        delivered_injection_ids: BTreeSet::new(),
         now_unix_ms: 1_700_700_000_000,
         continuation_ttl_ms: Some(60_000),
     }

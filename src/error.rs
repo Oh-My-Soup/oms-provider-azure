@@ -4,6 +4,7 @@ use oms_contracts::{ContractError, LogicalCallId};
 pub use oms_provider_support::MalformedCorrelationKind;
 use oms_provider_support::{
     ErrorCodeField, ErrorScrub, JsonErrorFormat, LogicalCallIdsExhausted, REDACTED_CREDENTIAL,
+    UnresolvedContribution, WireCallIdConflict,
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
@@ -66,6 +67,10 @@ pub enum AzureError {
     #[error("JSON codec error: {0}")]
     Json(String),
 
+    /// The request must contain a prompt contribution whose text is gone.
+    #[error(transparent)]
+    UnresolvedContribution(#[from] UnresolvedContribution),
+
     /// Downstream `mpsc::Sender<ProviderEvent>` receiver was dropped mid-stream.
     #[error("provider event stream receiver dropped")]
     StreamReceiverClosed,
@@ -83,6 +88,75 @@ impl AzureError {
     /// Returns `true` if this error is an RFC-0001 B4 malformed native correlation rejection.
     pub const fn is_malformed_native_correlation(&self) -> bool {
         matches!(self, Self::MalformedNativeCorrelation { .. })
+    }
+
+    /// Whether the server no longer has the response that the request continues.
+    ///
+    /// The server rejects such a request before it generates anything, so sending the full
+    /// history instead does not repeat work.
+    pub fn is_lost_response(&self) -> bool {
+        match self {
+            Self::HttpStatus {
+                status,
+                provider_code,
+                body_excerpt,
+            } => names_lost_response(*status, provider_code.as_deref(), body_excerpt),
+            Self::ProviderResponseFailed {
+                code: Some(code), ..
+            } => is_lost_response_code(code),
+            _ => false,
+        }
+    }
+
+    /// Whether the server refused encrypted reasoning: it cannot read an item, it wants the
+    /// output that followed one, or the model or API version does not support them.
+    pub(crate) fn is_rejected_reasoning(&self) -> bool {
+        const INVALID_CONTENT: &str = "invalid_encrypted_content";
+        match self {
+            Self::HttpStatus {
+                status: 400,
+                provider_code,
+                body_excerpt,
+            } => {
+                let message = body_excerpt.to_ascii_lowercase();
+                provider_code.as_deref() == Some(INVALID_CONTENT)
+                    || message.contains("encrypted")
+                    || message.contains("required following item")
+                    || message.contains("include")
+            }
+            Self::ProviderResponseFailed { code, .. } => code.as_deref() == Some(INVALID_CONTENT),
+            _ => false,
+        }
+    }
+}
+
+fn is_lost_response_code(code: &str) -> bool {
+    code.eq_ignore_ascii_case("previous_response_not_found")
+        || code.eq_ignore_ascii_case("response_not_found")
+}
+
+/// Whether an HTTP error means that the response a request continues expired or was evicted.
+pub(crate) fn names_lost_response(status: u16, code: Option<&str>, message: &str) -> bool {
+    if status != 404 && status != 400 {
+        return false;
+    }
+    let message = message.to_ascii_lowercase();
+    code.is_some_and(is_lost_response_code)
+        || message.contains("previous_response_not_found")
+        || message.contains("previous_response_id")
+        || message.contains("previous response")
+        // A bare 404 on a continuation turn whose body mentions response not found / expired.
+        || (status == 404 && (message.contains("not found") || message.contains("expired")))
+}
+
+impl From<WireCallIdConflict> for AzureError {
+    fn from(error: WireCallIdConflict) -> Self {
+        Self::MalformedNativeCorrelation {
+            kind: MalformedCorrelationKind::DuplicateCallId,
+            logical_call_ids: vec![error.logical_call_id],
+            native_call_id: Some(scrub_error_label(error.call_id.as_str())),
+            detail: error.to_string(),
+        }
     }
 }
 

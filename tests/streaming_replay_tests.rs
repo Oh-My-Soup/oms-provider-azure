@@ -1,0 +1,788 @@
+//! Streaming, continuation fallback and replay of encrypted reasoning
+//! (RFC-0001 §4.4 Slots 1 and 2, Scenario 12).
+
+#![forbid(unsafe_code)]
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{Arc, Mutex},
+};
+
+use async_trait::async_trait;
+use oms_contracts::{
+    ArtifactDigest, AttemptId, AuthorizationDomain, BlobRef, BranchId, CanonicalMessage,
+    ContentBlock, ContentDigest, Continuation, DeliveryState, ExecutionContextScope,
+    ExecutionOwner, HttpBrokerRequest, HttpBrokerResponse, InjectionReceipt, LogicalCallId,
+    MessageRole, PromptRegion, ProviderAccountAffinity, ProviderCallId, ProviderEvent,
+    ProviderRequestPlan, ProviderTurnResult, ReplayMode, RunId, SecretHandleId, SessionId,
+    ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
+};
+use oms_provider_azure::{
+    AzureError, AzureOpenAiResponsesConfig, AzureOpenAiResponsesProvider, AzureReasoningEffort,
+    FixedClock, InMemoryContributionResolver, InMemoryReplayPayloadStore, ReplayPayloadStore,
+    model_family,
+};
+use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+type Chunks = mpsc::Receiver<Result<Vec<u8>, SdkError>>;
+
+/// Broker that answers with queued responses, whose bodies arrive in chunks.
+#[derive(Default)]
+struct ChunkBroker {
+    requests: Mutex<Vec<HttpBrokerRequest>>,
+    responses: Mutex<VecDeque<(u16, Chunks)>>,
+}
+
+impl ChunkBroker {
+    fn push(&self, status: u16, chunks: Chunks) {
+        self.responses.lock().unwrap().push_back((status, chunks));
+    }
+
+    fn push_body(&self, status: u16, body: &str) {
+        self.push(status, closed_chunks(&[body.as_bytes()]));
+    }
+
+    fn bodies(&self) -> Vec<Value> {
+        self.raw_bodies()
+            .iter()
+            .map(|body| serde_json::from_str(body).unwrap())
+            .collect()
+    }
+
+    fn raw_bodies(&self) -> Vec<String> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| String::from_utf8(request.body.clone()).unwrap())
+            .collect()
+    }
+}
+
+#[async_trait]
+impl HttpCredentialBroker for ChunkBroker {
+    async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        Err(SdkError::Internal(
+            "the provider must stream the response".to_owned(),
+        ))
+    }
+
+    async fn execute_http_stream(
+        &self,
+        req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        let final_url = req.url.clone();
+        self.requests.lock().unwrap().push(req);
+        let (status, chunks) = self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("a queued response");
+        Ok(HttpBrokerStreamResponse {
+            status,
+            headers: BTreeMap::new(),
+            final_url,
+            redirect_count: 0,
+            chunks,
+        })
+    }
+}
+
+fn closed_chunks(parts: &[&[u8]]) -> Chunks {
+    let (sender, receiver) = mpsc::channel(parts.len().max(1));
+    for part in parts {
+        sender.try_send(Ok(part.to_vec())).unwrap();
+    }
+    receiver
+}
+
+fn frame(payload: &Value) -> String {
+    format!("data: {payload}\n\n")
+}
+
+/// The spaces, the escape and the field order must survive the round trip.
+const REASONING_ITEM: &str = r#"{"type":"reasoning", "id":"rs_1","summary":[{"type":"summary_text","text":"Plan"}],"encrypted_content":"enc-\u0041"}"#;
+
+/// Stream with encrypted reasoning, text with multi-byte characters and a tool call.
+fn tool_turn_sse(response_id: &str) -> String {
+    let reasoning_done = format!(
+        r#"data: {{"type":"response.output_item.done","output_index":0,"item":{REASONING_ITEM}}}"#
+    );
+    [
+        frame(&json!({"type": "response.created", "response": {"id": response_id}})),
+        // The content in this event is not complete yet.
+        frame(&json!({
+            "type": "response.output_item.added", "output_index": 0,
+            "item": {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc"}
+        })),
+        format!("{reasoning_done}\r\n\r\n"),
+        frame(&json!({
+            "type": "response.output_text.delta", "output_index": 1, "delta": "Straße 🦀"
+        })),
+        frame(&json!({
+            "type": "response.output_item.done", "output_index": 2,
+            "item": {
+                "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read_file",
+                "arguments": "{\"path\":\"a.rs\"}"
+            }
+        })),
+        frame(&json!({
+            "type": "response.completed",
+            "response": {"id": response_id, "status": "completed", "usage": {"input_tokens": 3}}
+        })),
+    ]
+    .concat()
+}
+
+fn text_turn_sse(response_id: &str) -> String {
+    let delta = json!({"type": "response.output_text.delta", "output_index": 0, "delta": "Done"});
+    let completed = json!({
+        "type": "response.completed", "response": {"id": response_id, "status": "completed"}
+    });
+    frame(&delta) + &frame(&completed)
+}
+
+fn config() -> AzureOpenAiResponsesConfig {
+    AzureOpenAiResponsesConfig::from_resource(
+        "contoso",
+        "gpt-5.4",
+        ProviderAccountAffinity::new("account-a").unwrap(),
+        SecretHandleId::new("key").unwrap(),
+    )
+    .with_reasoning_effort(AzureReasoningEffort::High)
+}
+
+fn provider(
+    config: AzureOpenAiResponsesConfig,
+    broker: &Arc<ChunkBroker>,
+) -> AzureOpenAiResponsesProvider {
+    let broker: Arc<dyn HttpCredentialBroker> = broker.clone();
+    AzureOpenAiResponsesProvider::new(config, broker)
+        .unwrap()
+        .with_clock(Arc::new(FixedClock::new(1_000)))
+}
+
+fn message(
+    entry_id: u64,
+    turn_id: u64,
+    role: MessageRole,
+    content: Vec<ContentBlock>,
+) -> CanonicalMessage {
+    CanonicalMessage {
+        entry_id,
+        parent_entry_id: entry_id.checked_sub(1).filter(|parent| *parent > 0),
+        turn_id: TurnId::new(turn_id),
+        role,
+        content,
+        created_at_unix_ms: entry_id,
+        injection_receipts: Vec::new(),
+    }
+}
+
+fn text(text: &str) -> ContentBlock {
+    ContentBlock::Text {
+        text: text.to_owned(),
+    }
+}
+
+fn plan(turn_id: u64, messages: Vec<CanonicalMessage>) -> ProviderRequestPlan {
+    ProviderRequestPlan {
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        run_id: RunId::initial(),
+        turn_id: TurnId::new(turn_id),
+        attempt_id: AttemptId::initial(),
+        model: "gpt-5.4".to_owned(),
+        messages,
+        tools: Vec::new(),
+        rendered_contributions: Vec::new(),
+        replay_attachments: Vec::new(),
+        continuation: None,
+        projection_constraints: None,
+        cache_routing_key: None,
+        prefix_fingerprint: None,
+        authorization_domain: AuthorizationDomain::new("workspace").unwrap(),
+        plan_digest: ContentDigest::sha256_of(b"plan"),
+    }
+}
+
+fn first_plan() -> ProviderRequestPlan {
+    plan(
+        1,
+        vec![message(1, 1, MessageRole::User, vec![text("Read a.rs")])],
+    )
+}
+
+fn tool_result(call: &ToolCallSpec) -> ContentBlock {
+    ContentBlock::ToolResult(ToolResultBlock {
+        logical_call_id: call.logical_call_id,
+        provider_call_id: call.provider_call_id.clone(),
+        provider_item_id: None,
+        tool_name: call.tool_name.clone(),
+        outcome: ToolOutcome::Completed {
+            output: ToolOutput::text("fn main() {}"),
+        },
+    })
+}
+
+/// The request after a tool turn, with the state that the turn returned.
+fn second_plan(first: &ProviderTurnResult) -> ProviderRequestPlan {
+    let mut messages = first_plan().messages;
+    messages.push(message(
+        2,
+        1,
+        MessageRole::Assistant,
+        first.assistant_content.clone(),
+    ));
+    messages.push(message(
+        3,
+        1,
+        MessageRole::Tool,
+        vec![tool_result(&first.tool_calls[0])],
+    ));
+    let mut second = plan(2, messages);
+    second.replay_attachments = first.replay_attachments.clone();
+    second.continuation = first.continuation.clone();
+    second
+}
+
+async fn run(
+    provider: &AzureOpenAiResponsesProvider,
+    plan: ProviderRequestPlan,
+) -> (Result<ProviderTurnResult, AzureError>, Vec<ProviderEvent>) {
+    let (sender, receiver) = mpsc::channel(64);
+    let result = provider.stream_turn_typed(plan, sender).await;
+    (result, drain(receiver))
+}
+
+/// Take the events that arrived. The time of the acknowledgement is set to 0, because it differs
+/// between runs.
+fn drain(mut receiver: mpsc::Receiver<ProviderEvent>) -> Vec<ProviderEvent> {
+    std::iter::from_fn(|| receiver.try_recv().ok())
+        .map(|event| match event {
+            ProviderEvent::RequestAcknowledged { response_id, .. } => {
+                ProviderEvent::RequestAcknowledged {
+                    response_id,
+                    acknowledged_at_unix_ms: 0,
+                }
+            }
+            event => event,
+        })
+        .collect()
+}
+
+/// Run the first turn. Its reasoning is in `store`.
+async fn finish_first_turn(store: &Arc<InMemoryReplayPayloadStore>) -> ProviderTurnResult {
+    let broker = Arc::new(ChunkBroker::default());
+    broker.push_body(200, &tool_turn_sse("resp_1"));
+    let store: Arc<dyn ReplayPayloadStore> = store.clone();
+    let provider = provider(config(), &broker).with_replay_store(store);
+    run(&provider, first_plan()).await.0.unwrap()
+}
+
+/// `body` in two chunks for each position, and in chunks of one byte.
+fn splits(body: &str) -> Vec<Chunks> {
+    let bytes = body.as_bytes();
+    let mut splits: Vec<Chunks> = (0..=bytes.len())
+        .map(|position| {
+            let (start, end) = bytes.split_at(position);
+            closed_chunks(&[start, end])
+        })
+        .collect();
+    splits.push(closed_chunks(&bytes.chunks(1).collect::<Vec<_>>()));
+    splits
+}
+
+#[tokio::test]
+async fn responses_events_do_not_depend_on_chunk_boundaries() {
+    let body = tool_turn_sse("resp_1");
+    let mut expected = None;
+    for chunks in splits(&body) {
+        let broker = Arc::new(ChunkBroker::default());
+        broker.push(200, chunks);
+        let (result, events) = run(&provider(config(), &broker), first_plan()).await;
+        let actual = (result.unwrap(), events);
+        assert_eq!(*expected.get_or_insert_with(|| actual.clone()), actual);
+    }
+
+    let (result, events) = expected.unwrap();
+    assert_eq!(
+        result.assistant_content[..2],
+        [
+            ContentBlock::Reasoning {
+                text: "Plan".to_owned(),
+                signature: Some("enc-A".to_owned()),
+            },
+            text("Straße 🦀"),
+        ]
+    );
+    assert_eq!(result.tool_calls.len(), 1);
+    assert!(events.contains(&ProviderEvent::TextDelta {
+        delta: "Straße 🦀".to_owned()
+    }));
+}
+
+#[tokio::test]
+async fn text_is_sent_before_the_response_ends() {
+    let start = frame(&json!({
+        "type": "response.output_text.delta", "output_index": 0, "delta": "Hello"
+    }));
+    let end = frame(&json!({
+        "type": "response.completed", "response": {"id": "resp_1", "status": "completed"}
+    }));
+    let broker = Arc::new(ChunkBroker::default());
+    let (chunk_sender, chunks) = mpsc::channel(1);
+    broker.push(200, chunks);
+    let (event_sender, mut events) = mpsc::channel(64);
+    let turn = tokio::spawn(async move {
+        let provider = provider(config(), &broker);
+        provider.stream_turn_typed(first_plan(), event_sender).await
+    });
+
+    chunk_sender.send(Ok(start.into_bytes())).await.unwrap();
+    assert!(matches!(
+        events.recv().await,
+        Some(ProviderEvent::RequestAcknowledged { .. })
+    ));
+    assert_eq!(
+        events.recv().await,
+        Some(ProviderEvent::TextDelta {
+            delta: "Hello".to_owned()
+        })
+    );
+
+    // The connection stays open after the end of the response.
+    chunk_sender.send(Ok(end.into_bytes())).await.unwrap();
+    let result = turn.await.unwrap().unwrap();
+    assert_eq!(result.assistant_content, [text("Hello")]);
+}
+
+#[tokio::test]
+async fn a_failed_transfer_is_an_error_after_the_events_that_arrived() {
+    let broker = Arc::new(ChunkBroker::default());
+    let (chunk_sender, chunks) = mpsc::channel(2);
+    let delta = json!({"type": "response.output_text.delta", "output_index": 0, "delta": "Hel"});
+    chunk_sender
+        .try_send(Ok(frame(&delta).into_bytes()))
+        .unwrap();
+    let reset = SdkError::Internal("connection reset".to_owned());
+    chunk_sender.try_send(Err(reset.clone())).unwrap();
+    broker.push(200, chunks);
+
+    let (result, events) = run(&provider(config(), &broker), first_plan()).await;
+    assert_eq!(result, Err(AzureError::Broker(reset)));
+    assert!(events.contains(&ProviderEvent::TextDelta {
+        delta: "Hel".to_owned()
+    }));
+}
+
+#[tokio::test]
+async fn a_lost_response_falls_back_to_the_full_history_once() {
+    let store = Arc::new(InMemoryReplayPayloadStore::new());
+    let first = finish_first_turn(&store).await;
+    let lost = json!({"error": {
+        "code": "previous_response_not_found",
+        "message": "Previous response with id 'resp_1' not found."
+    }});
+    let http_error = lost.to_string();
+    let stream_error = frame(&json!({"type": "error", "error": lost["error"]}));
+
+    for (status, rejection) in [(400, &http_error), (404, &http_error), (200, &stream_error)] {
+        let broker = Arc::new(ChunkBroker::default());
+        broker.push_body(status, rejection);
+        broker.push_body(200, &text_turn_sse("resp_2"));
+        let result = run(&provider(config(), &broker), second_plan(&first))
+            .await
+            .0;
+        assert_eq!(result.unwrap().response_id.as_deref(), Some("resp_2"));
+
+        let bodies = broker.bodies();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0]["previous_response_id"], "resp_1");
+        assert_eq!(bodies[0]["input"].as_array().unwrap().len(), 1);
+        assert_eq!(bodies[1].get("previous_response_id"), None);
+        let history = bodies[1]["input"].to_string();
+        for once in ["Read a.rs", "\"function_call\"", "fn main() {}"] {
+            assert_eq!(history.matches(once).count(), 1, "{once} in {history}");
+        }
+    }
+
+    // The full history is not sent a second time, and other errors do not cause it.
+    let broker = Arc::new(ChunkBroker::default());
+    broker.push_body(400, &http_error);
+    broker.push_body(400, &http_error);
+    let provider = provider(config(), &broker);
+    assert!(run(&provider, second_plan(&first)).await.0.is_err());
+    assert_eq!(broker.bodies().len(), 2);
+
+    broker.push_body(429, r#"{"error":{"message":"Rate limit reached"}}"#);
+    assert!(run(&provider, second_plan(&first)).await.0.is_err());
+    assert_eq!(broker.bodies().len(), 3);
+}
+
+#[tokio::test]
+async fn a_response_that_was_not_stored_is_not_continued() {
+    let broker = Arc::new(ChunkBroker::default());
+    let body = json!({"id": "resp_1", "status": "completed", "store": false, "output": [
+        {"type": "message", "content": [{"type": "output_text", "text": "Hi"}]}
+    ]});
+    broker.push_body(200, &body.to_string());
+    let result = run(&provider(config(), &broker), first_plan()).await.0;
+    assert_eq!(result.unwrap().continuation, None);
+}
+
+#[tokio::test]
+async fn encrypted_reasoning_is_sent_back_verbatim_after_a_restart() {
+    let store = Arc::new(InMemoryReplayPayloadStore::new());
+    let first = finish_first_turn(&store).await;
+    let signed: Vec<_> = first
+        .replay_attachments
+        .iter()
+        .filter(|attachment| attachment.replay_mode == ReplayMode::SignedBlock)
+        .collect();
+    assert_eq!(signed.len(), 1);
+    for attachment in &first.replay_attachments {
+        assert!(store.contains(&attachment.payload_ref));
+    }
+
+    let mut second = second_plan(&first);
+    second.continuation = None;
+    let sent_body = |config: AzureOpenAiResponsesConfig, plan: ProviderRequestPlan| {
+        let store: Arc<dyn ReplayPayloadStore> = store.clone();
+        async move {
+            let broker = Arc::new(ChunkBroker::default());
+            broker.push_body(200, &text_turn_sse("resp_2"));
+            let provider = provider(config, &broker).with_replay_store(store);
+            run(&provider, plan).await.0.unwrap();
+            broker.raw_bodies().remove(0)
+        }
+    };
+
+    let body = sent_body(config(), second.clone()).await;
+    assert_eq!(body.matches(REASONING_ITEM).count(), 1, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    let kinds: Vec<&str> = parsed["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "message",
+            "reasoning",
+            "message",
+            "function_call",
+            "function_call_output"
+        ]
+    );
+    assert_eq!(parsed["include"], json!(["reasoning.encrypted_content"]));
+
+    // A snapshot of the same model may read it. Another account, endpoint or deployment may not.
+    let mut snapshot = second.clone();
+    snapshot.model = "gpt-5.4-2026-03-05".to_owned();
+    assert!(sent_body(config(), snapshot).await.contains(REASONING_ITEM));
+
+    let mut other_account = config();
+    other_account.account_affinity = ProviderAccountAffinity::new("account-b").unwrap();
+    let mut other_endpoint = config();
+    other_endpoint.azure_resource_name = Some("fabrikam".to_owned());
+    let other_deployment = config().with_deployment_name("gpt-5.4-mini");
+    for (config, plan) in [
+        (other_account, second.clone()),
+        (other_endpoint, second.clone()),
+        (other_deployment, second.clone()),
+    ] {
+        let body = sent_body(config, plan).await;
+        assert!(!body.contains("rs_1") && !body.contains("enc-"), "{body}");
+        assert!(!body.contains("Plan"), "{body}");
+    }
+
+    // A payload that was changed in the store is not sent either.
+    store.store_bytes(signed[0].payload_ref.clone(), b"{}".to_vec());
+    assert!(!sent_body(config(), second).await.contains("rs_1"));
+}
+
+#[tokio::test]
+async fn reasoning_without_the_output_that_followed_it_is_not_sent() {
+    let store = Arc::new(InMemoryReplayPayloadStore::new());
+    let first = finish_first_turn(&store).await;
+    let hosted_call = ContentBlock::ToolCall(ToolCallSpec {
+        logical_call_id: LogicalCallId::new(9),
+        provider_call_id: None,
+        provider_item_id: None,
+        execution_owner: ExecutionOwner::Provider,
+        tool_name: "web_search_call".to_owned(),
+        arguments_json: json!({}),
+    });
+    let reasoning = first.assistant_content[0].clone();
+
+    for (content, is_sent) in [
+        (vec![reasoning.clone()], false),
+        (vec![reasoning.clone(), hosted_call, text("Found")], false),
+        (vec![reasoning, text("Found")], true),
+    ] {
+        let mut messages = first_plan().messages;
+        messages.push(message(2, 1, MessageRole::Assistant, content));
+        messages.push(message(3, 2, MessageRole::User, vec![text("Go on")]));
+        let mut next = plan(2, messages);
+        next.replay_attachments = first.replay_attachments.clone();
+
+        let broker = Arc::new(ChunkBroker::default());
+        broker.push_body(200, &text_turn_sse("resp_2"));
+        let store: Arc<dyn ReplayPayloadStore> = store.clone();
+        let provider = provider(config(), &broker).with_replay_store(store);
+        run(&provider, next).await.0.unwrap();
+        assert_eq!(broker.raw_bodies()[0].contains(REASONING_ITEM), is_sent);
+    }
+}
+
+#[tokio::test]
+async fn refused_reasoning_is_left_out_of_a_second_request() {
+    let store = Arc::new(InMemoryReplayPayloadStore::new());
+    let first = finish_first_turn(&store).await;
+    let mut second = second_plan(&first);
+    second.continuation = None;
+
+    let broker = Arc::new(ChunkBroker::default());
+    let shared: Arc<dyn ReplayPayloadStore> = store.clone();
+    let provider = provider(config(), &broker).with_replay_store(shared);
+    let refused = json!({"error": {
+        "code": "invalid_encrypted_content",
+        "message": "The content for item rs_1 could not be verified."
+    }});
+    broker.push_body(400, &refused.to_string());
+    broker.push_body(200, &text_turn_sse("resp_2"));
+    run(&provider, second.clone()).await.0.unwrap();
+    let bodies = broker.raw_bodies();
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[0].contains(REASONING_ITEM));
+    assert!(!bodies[1].contains("rs_1") && !bodies[1].contains("\"include\""));
+
+    // The refusal was about one item, so the next request asks for reasoning again.
+    broker.push_body(200, &text_turn_sse("resp_3"));
+    run(&provider, second).await.0.unwrap();
+    assert!(broker.raw_bodies()[2].contains("\"include\""));
+
+    // A model without support is asked only once.
+    let unsupported =
+        r#"{"error":{"message":"Encrypted content is not supported with this model."}}"#;
+    broker.push_body(400, unsupported);
+    broker.push_body(200, &text_turn_sse("resp_4"));
+    broker.push_body(200, &text_turn_sse("resp_5"));
+    run(&provider, first_plan()).await.0.unwrap();
+    run(&provider, first_plan()).await.0.unwrap();
+    let bodies = broker.raw_bodies();
+    assert_eq!(bodies.len(), 6);
+    assert!(bodies[3].contains("\"include\""));
+    assert!(!bodies[4].contains("\"include\"") && !bodies[5].contains("\"include\""));
+}
+
+fn receipt(id: &str, placement: PromptRegion, delivery_state: DeliveryState) -> InjectionReceipt {
+    InjectionReceipt {
+        injection_id: id.to_owned(),
+        module_digest: ArtifactDigest::sha256_of(b"module"),
+        config_digest: ContentDigest::sha256_of(b"config"),
+        renderer_version: semver::Version::new(0, 1, 0),
+        placement,
+        ordering_key: id.to_owned(),
+        rendered_content_ref: BlobRef::new(format!("blob:{id}")).unwrap(),
+        rendered_content_digest: ContentDigest::sha256_of(id.as_bytes()),
+        visibility_scope: ExecutionContextScope::UserGlobal,
+        delivery_state,
+        delivered_at_unix_ms: None,
+    }
+}
+
+fn resolver(receipts: &[InjectionReceipt]) -> Arc<InMemoryContributionResolver> {
+    let mut resolver = InMemoryContributionResolver::new();
+    for receipt in receipts {
+        resolver.insert(
+            receipt.rendered_content_ref.clone(),
+            format!("text of {}", receipt.injection_id),
+        );
+    }
+    Arc::new(resolver)
+}
+
+/// Texts of the input items of a request, for messages with their role.
+fn input_texts(body: &Value) -> Vec<String> {
+    body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| match item["role"].as_str() {
+            Some(role) => format!("{role}: {}", item["content"][0]["text"].as_str().unwrap()),
+            None => item["type"].as_str().unwrap().to_owned(),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_repeated_recall_is_sent_unless_the_continued_responses_have_it() {
+    let store = Arc::new(InMemoryReplayPayloadStore::new());
+    let adopted = |id: &str, region| receipt(id, region, DeliveryState::CanonicallyAdopted);
+    let all = [
+        adopted("notes", PromptRegion::SessionStartMemory),
+        adopted("recall a", PromptRegion::TurnLocalRecall),
+        adopted("recall x", PromptRegion::TurnLocalRecall),
+    ];
+    let broker = Arc::new(ChunkBroker::default());
+    let shared: Arc<dyn ReplayPayloadStore> = store.clone();
+    let provider = provider(config(), &broker)
+        .with_replay_store(shared)
+        .with_contribution_resolver(resolver(&all));
+
+    // The full history of this run has no recall x, although an earlier run adopted it.
+    broker.push_body(200, &tool_turn_sse("resp_1"));
+    let mut first_request = first_plan();
+    first_request.rendered_contributions = all[..2].to_vec();
+    let first = run(&provider, first_request).await.0.unwrap();
+
+    // The next request recalls x again, and the one after that repeats it.
+    broker.push_body(200, &text_turn_sse("resp_2"));
+    let mut second = second_plan(&first);
+    second.rendered_contributions = all.to_vec();
+    let result = run(&provider, second.clone()).await.0.unwrap();
+
+    broker.push_body(200, &text_turn_sse("resp_3"));
+    let mut third = second.clone();
+    third.messages.push(message(
+        4,
+        2,
+        MessageRole::Assistant,
+        result.assistant_content,
+    ));
+    third
+        .messages
+        .push(message(5, 3, MessageRole::User, vec![text("Go on")]));
+    third.continuation = result.continuation;
+    run(&provider, third.clone()).await.0.unwrap();
+
+    let bodies = broker.bodies();
+    assert_eq!(
+        input_texts(&bodies[0]),
+        [
+            "user: text of notes",
+            "user: text of recall a",
+            "user: Read a.rs"
+        ]
+    );
+    assert_eq!(bodies[1]["previous_response_id"], "resp_1");
+    assert_eq!(
+        input_texts(&bodies[1]),
+        ["function_call_output", "user: text of recall x"]
+    );
+    assert_eq!(bodies[2]["previous_response_id"], "resp_2");
+    assert_eq!(input_texts(&bodies[2]), ["user: Go on"]);
+
+    // An older version did not record what the server has, so the full history is sent. Recall
+    // is next to the last user message, after the earlier exchanges.
+    broker.push_body(200, &text_turn_sse("resp_4"));
+    let continuation = third.continuation.as_mut().unwrap();
+    continuation.delivered_injection_ids = None;
+    let stored = serde_json::to_string(continuation).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Continuation>(&stored).unwrap(),
+        *continuation
+    );
+    run(&provider, third).await.0.unwrap();
+    let body = broker.bodies().remove(3);
+    assert_eq!(body.get("previous_response_id"), None);
+    assert_eq!(
+        input_texts(&body),
+        [
+            "user: text of notes",
+            "user: Read a.rs",
+            "reasoning",
+            "assistant: Straße 🦀",
+            "function_call",
+            "function_call_output",
+            "assistant: Done",
+            "user: text of recall a",
+            "user: text of recall x",
+            "user: Go on",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_missing_contribution_text_stops_the_request() {
+    let mut first = first_plan();
+    first.rendered_contributions = vec![receipt(
+        "lost",
+        PromptRegion::TurnLocalRecall,
+        DeliveryState::Frozen,
+    )];
+    let broker = Arc::new(ChunkBroker::default());
+    let provider = provider(config(), &broker).with_contribution_resolver(resolver(&[]));
+    let error = run(&provider, first).await.0.unwrap_err();
+    assert!(matches!(error, AzureError::UnresolvedContribution(_)));
+    assert_eq!(broker.bodies(), [] as [Value; 0]);
+}
+
+#[tokio::test]
+async fn history_of_a_provider_without_call_ids_gets_derived_ids() {
+    // Older versions stored an ID of their own for calls of Ollama.
+    for stored_id in [None, Some("ollama-call-1")] {
+        let call = ToolCallSpec {
+            logical_call_id: LogicalCallId::new(7),
+            provider_call_id: stored_id.map(|id| ProviderCallId::new(id).unwrap()),
+            provider_item_id: None,
+            execution_owner: ExecutionOwner::Host,
+            tool_name: "read_file".to_owned(),
+            arguments_json: json!({"path": "a.rs"}),
+        };
+        let mut messages = first_plan().messages;
+        messages.push(message(
+            2,
+            1,
+            MessageRole::Assistant,
+            vec![ContentBlock::ToolCall(call.clone())],
+        ));
+        messages.push(message(3, 1, MessageRole::Tool, vec![tool_result(&call)]));
+
+        let broker = Arc::new(ChunkBroker::default());
+        broker.push_body(200, &text_turn_sse("resp_1"));
+        let provider = provider(config(), &broker);
+        run(&provider, plan(2, messages)).await.0.unwrap();
+
+        let bodies = broker.bodies();
+        assert_eq!(bodies[0]["input"][1]["call_id"], "oms_call_7");
+        assert_eq!(bodies[0]["input"][2]["call_id"], "oms_call_7");
+    }
+}
+
+#[tokio::test]
+async fn stored_reasoning_does_not_keep_the_history_from_compaction() {
+    let store = Arc::new(InMemoryReplayPayloadStore::new());
+    let first = finish_first_turn(&store).await;
+    let with_attachments = second_plan(&first);
+    let mut without_attachments = with_attachments.clone();
+    without_attachments.replay_attachments.clear();
+
+    let provider = provider(config(), &Arc::new(ChunkBroker::default()));
+    assert_eq!(
+        provider.compute_projection_constraints(&with_attachments),
+        provider.compute_projection_constraints(&without_attachments)
+    );
+}
+
+#[test]
+fn the_model_family_is_the_name_without_a_snapshot_date() {
+    for (model, family) in [
+        ("gpt-5.4", "gpt-5.4"),
+        (" GPT-5.4-2026-03-05 ", "gpt-5.4"),
+        ("gpt-5.4-mini", "gpt-5.4-mini"),
+        ("gpt-5.4-2026-3-05", "gpt-5.4-2026-3-05"),
+        ("-2026-03-05", "-2026-03-05"),
+        ("ü-2026-03-05", "ü"),
+        ("", ""),
+    ] {
+        assert_eq!(model_family(model), family, "{model}");
+    }
+}

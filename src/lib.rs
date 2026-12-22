@@ -25,6 +25,10 @@
 //!   `previous_response_id` + delta items when continuation is valid and cleanly drops
 //!   `previous_response_id` for full canonical replay on pre-flight expiry/mismatch OR
 //!   server-side `404`/`previous_response_not_found` eviction with zero duplicated native input.
+//! - **Encrypted reasoning**: Reasoning items with `encrypted_content` are kept in a
+//!   [`ReplayPayloadStore`] and sent back as the text that arrived, but only for the same
+//!   endpoint, account and deployment family.
+//! - **Streaming**: Events are sent as the response arrives.
 //! - **UTF-8-Safe Chunked SSE Parsing**: Incrementally buffers raw bytes across network
 //!   chunk boundaries so multi-byte UTF-8 characters split across frames decode losslessly.
 
@@ -35,6 +39,7 @@ pub mod encode;
 pub mod error;
 pub mod parse;
 pub mod provider;
+pub mod replay;
 
 pub use config::{
     AZURE_OPENAI_RESPONSES_API_FAMILY, AtomicEpochProvider, AzureAuthKind,
@@ -42,7 +47,7 @@ pub use config::{
     Clock, DEFAULT_COMPAT_CLASS, DEFAULT_CONTINUATION_TTL_MS, DEFAULT_ENCODING_REV,
     DEFAULT_TIMEOUT_MS, EpochProvider, EpochSnapshot, FixedClock, LogicalCallIdAllocator,
     PROVIDER_ID, PROVIDER_MODULE_ID, PROVIDER_VERSION, StaticEpochProvider, SystemClock,
-    parse_azure_deployment_name_map, resolve_azure_endpoint, resolve_deployment_name,
+    model_family, parse_azure_deployment_name_map, resolve_azure_endpoint, resolve_deployment_name,
 };
 pub use encode::{
     ContributionResolver, EncodeOptions, EncodedResponsesRequest, FallbackReason,
@@ -59,3 +64,4 @@ pub use parse::{
     parse_responses_stream,
 };
 pub use provider::{AzureOpenAiResponsesProvider, is_continuation_expired_http_error};
+pub use replay::{InMemoryReplayPayloadStore, ReplayPayloadStore, SignedReasoningPayload};
