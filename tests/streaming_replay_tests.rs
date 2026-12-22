@@ -912,3 +912,38 @@ fn an_endpoint_error_does_not_show_the_endpoint() {
     assert!(message.contains("invalid azure_base_url"), "{message}");
     assert!(!message.contains("hunter"), "{message}");
 }
+
+#[tokio::test]
+async fn a_call_does_not_run_without_arguments_that_the_last_event_leaves_out() {
+    let call = json!({
+        "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read_file",
+        "arguments": ""
+    });
+    let added = frame(&json!({
+        "type": "response.output_item.added", "output_index": 0, "item": call
+    }));
+    let delta = frame(&json!({
+        "type": "response.function_call_arguments.delta", "output_index": 0,
+        "delta": "{\"path\":\"a.rs\"}"
+    }));
+    let arguments_done = frame(&json!({
+        "type": "response.function_call_arguments.done", "output_index": 0, "arguments": ""
+    }));
+    let completed = frame(&json!({"type": "response.completed", "response": {
+        "id": "resp_1", "status": "completed", "output": [call]
+    }}));
+    let body = [added.as_str(), &delta, &arguments_done, &completed].concat();
+    let (result, _) = run_body(&body).await;
+    assert_eq!(
+        result.unwrap().tool_calls[0].arguments_json,
+        json!({"path": "a.rs"})
+    );
+
+    // Only the name of the event says that the reply was cut off.
+    let incomplete = frame(&json!({
+        "type": "response.incomplete", "response": {"id": "resp_1"}
+    }));
+    let (result, events) = run_body(&[added, incomplete].concat()).await;
+    assert!(malformed(result).contains("inside the arguments"));
+    assert!(!has_finished(&events));
+}

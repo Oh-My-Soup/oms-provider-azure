@@ -412,7 +412,10 @@ async fn process_sse_frame(
             ensure_acknowledged(acc, ctx, event_tx).await?;
             let output_index = parse_output_index(&payload)?;
             let item_id = payload.get("item_id").and_then(Value::as_str);
-            let done_args = payload.get("arguments").and_then(Value::as_str);
+            let done_args = payload
+                .get("arguments")
+                .and_then(Value::as_str)
+                .filter(|args| !args.is_empty());
             let done_name = payload.get("name").and_then(Value::as_str);
 
             if let Some(idx) = acc.resolve_index(output_index, item_id) {
@@ -444,6 +447,9 @@ async fn process_sse_frame(
         "response.completed" | "response.incomplete" => {
             let response = payload.get("response").unwrap_or(&payload);
             ingest_response_object(acc, response, trimmed, ctx, id_alloc, event_tx, false).await?;
+            if event_type == "response.incomplete" {
+                acc.status.get_or_insert_with(|| "incomplete".to_owned());
+            }
             return Ok(true);
         }
 

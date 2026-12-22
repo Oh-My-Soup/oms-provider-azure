@@ -291,7 +291,11 @@ pub(super) fn ingest_output_item(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            let raw_args = item.get("arguments").and_then(Value::as_str);
+            // Empty arguments never replace the ones that arrived.
+            let raw_args = item
+                .get("arguments")
+                .and_then(Value::as_str)
+                .filter(|args| !args.is_empty());
 
             if let Some(OutputItemState::FunctionCall(existing)) = acc.items.get_mut(&output_index)
             {
@@ -340,7 +344,7 @@ pub(super) fn ingest_output_item(
                         existing.final_arguments = Some(args.to_owned());
                     }
                 } else if let Some(args) = raw_args {
-                    if existing.arguments_buf.is_empty() && !args.is_empty() {
+                    if existing.arguments_buf.is_empty() {
                         args.clone_into(&mut existing.arguments_buf);
                     }
                 }
