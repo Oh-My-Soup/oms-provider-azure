@@ -1,0 +1,9 @@
+# The same bytes on every system. Digests and signatures cover whole files.
+* text=auto eol=lf
+
+# Signed files, public keys and archives are never converted.
+store-index.* -text
+*.pub -text
+*.sig -text
+*.gz binary
+*.zip binary
