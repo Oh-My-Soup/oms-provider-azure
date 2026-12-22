@@ -903,3 +903,12 @@ async fn an_item_after_the_largest_index_is_an_error() {
     .concat();
     malformed(run_body(&body).await.0);
 }
+
+#[test]
+fn an_endpoint_error_does_not_show_the_endpoint() {
+    let mut config = config();
+    config.azure_base_url = Some("https://user:hunter/2@contoso.example.com".to_owned());
+    let message = config.validate().unwrap_err().to_string();
+    assert!(message.contains("invalid azure_base_url"), "{message}");
+    assert!(!message.contains("hunter"), "{message}");
+}

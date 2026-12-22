@@ -571,9 +571,9 @@ pub fn resolve_azure_endpoint(config: &AzureOpenAiResponsesConfig) -> Result<Url
             ));
         }
         validate_raw_url_path_no_traversal(trimmed)?;
-        let parsed = Url::parse(trimmed).map_err(|err| {
-            AzureError::InvalidConfig(format!("invalid azure_base_url `{trimmed}`: {err}"))
-        })?;
+        // The URL is not shown, because it can contain a password or a key.
+        let parsed = Url::parse(trimmed)
+            .map_err(|err| AzureError::InvalidConfig(format!("invalid azure_base_url: {err}")))?;
         validate_base_url_security(&parsed)?;
         normalize_azure_responses_path(parsed)
     } else if let Some(ref raw_resource) = config.azure_resource_name {
