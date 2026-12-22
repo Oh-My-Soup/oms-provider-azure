@@ -118,7 +118,7 @@ impl AzureSseParser {
     ) -> Result<ProviderTurnResult, AzureError> {
         if !self.done {
             if let Some(frame) = self.decoder.finish().map_err(sse_utf8_error)? {
-                process_sse_frame(
+                self.done = process_sse_frame(
                     frame.event.as_deref(),
                     &frame.data,
                     &mut self.acc,
@@ -133,6 +133,12 @@ impl AzureSseParser {
         if !self.acc.seen_any_event {
             return Err(AzureError::MalformedResponse(
                 "Azure OpenAI Responses SSE stream contained zero response events".to_owned(),
+            ));
+        }
+        if !self.done {
+            return Err(AzureError::MalformedResponse(
+                "Azure OpenAI Responses SSE stream ended before `response.completed`, so the reply is incomplete"
+                    .to_owned(),
             ));
         }
 

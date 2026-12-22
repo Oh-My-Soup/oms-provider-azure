@@ -786,3 +786,45 @@ fn the_model_family_is_the_name_without_a_snapshot_date() {
         assert_eq!(model_family(model), family, "{model}");
     }
 }
+
+fn malformed(result: Result<ProviderTurnResult, AzureError>) -> String {
+    match result {
+        Err(AzureError::MalformedResponse(message)) => message,
+        other => panic!("expected a malformed response, got {other:?}"),
+    }
+}
+
+fn has_finished(events: &[ProviderEvent]) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event,
+            ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+        )
+    })
+}
+
+async fn run_body(body: &str) -> (Result<ProviderTurnResult, AzureError>, Vec<ProviderEvent>) {
+    let broker = Arc::new(ChunkBroker::default());
+    broker.push_body(200, body);
+    run(&provider(config(), &broker), first_plan()).await
+}
+
+#[tokio::test]
+async fn a_stream_that_ends_too_early_is_an_error() {
+    // The arguments of the call were still to come, so it must not run without any.
+    let call = frame(&json!({
+        "type": "response.output_item.added", "output_index": 0,
+        "item": {
+            "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read_file",
+            "arguments": ""
+        }
+    }));
+    let (result, events) = run_body(&call).await;
+    assert!(malformed(result).contains("ended before"));
+    assert!(!has_finished(&events));
+
+    // The last frame counts without a blank line after it.
+    let completed = json!({"type": "response.completed", "response": {"id": "resp_1"}});
+    let (result, _) = run_body(&format!("data: {completed}")).await;
+    assert_eq!(result.unwrap().response_id.as_deref(), Some("resp_1"));
+}
