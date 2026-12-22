@@ -1,4 +1,4 @@
-//! Azure OpenAI Responses configuration, deployment-name mapping, endpoint resolution,
+//! Azure `OpenAI` Responses configuration, deployment-name mapping, endpoint resolution,
 //! brokered auth modes, epoch fencing, clock abstraction, and checked `LogicalCallId`
 //! allocation (RFC-0001 v5 §2.2, §4.3, §4.4 Slot 1, R19, B5).
 
@@ -41,7 +41,7 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 /// Default ephemeral continuation TTL in milliseconds (1 hour).
 pub const DEFAULT_CONTINUATION_TTL_MS: u64 = 3_600_000;
 
-/// Parse an Azure OpenAI deployment-name map string (`model_a=dep_a,model_b=dep_b`),
+/// Parse an Azure `OpenAI` deployment-name map string (`model_a=dep_a,model_b=dep_b`),
 /// trimming whitespace and skipping empty or malformed entries cleanly.
 ///
 /// Faithfully mirrors upstream `parseAzureDeploymentNameMap` in
@@ -66,7 +66,7 @@ pub fn parse_azure_deployment_name_map(raw: &str) -> BTreeMap<String, String> {
     map
 }
 
-/// Brokered authentication scheme for Azure OpenAI Responses endpoints.
+/// Brokered authentication scheme for Azure `OpenAI` Responses endpoints.
 ///
 /// Raw API keys and Microsoft Entra ID bearer tokens are NEVER held in
 /// [`AzureOpenAiResponsesConfig`] or emitted by provider code; credentials are
@@ -75,7 +75,7 @@ pub fn parse_azure_deployment_name_map(raw: &str) -> BTreeMap<String, String> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AzureAuthKind {
-    /// Azure OpenAI API key injected by the broker into the `api-key` header.
+    /// Azure `OpenAI` API key injected by the broker into the `api-key` header.
     #[default]
     ApiKeyHeader,
     /// Microsoft Entra ID bearer token injected by the broker into
@@ -143,7 +143,7 @@ impl AzureReasoningSummary {
     }
 }
 
-/// Azure OpenAI Responses `service_tier` request setting.
+/// Azure `OpenAI` Responses `service_tier` request setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AzureServiceTier {
@@ -170,14 +170,14 @@ impl AzureServiceTier {
 /// bearer tokens (RFC-0001 §4.3, R19, B5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AzureOpenAiResponsesConfig {
-    /// Azure OpenAI resource name (e.g. `"my-org-openai"` -> `https://my-org-openai.openai.azure.com/openai/v1/responses`).
+    /// Azure `OpenAI` resource name (e.g. `"my-org-openai"` -> `https://my-org-openai.openai.azure.com/openai/v1/responses`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub azure_resource_name: Option<String>,
-    /// Explicit Azure OpenAI base or Responses URL (takes precedence over `azure_resource_name`).
+    /// Explicit Azure `OpenAI` base or Responses URL (takes precedence over `azure_resource_name`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub azure_base_url: Option<String>,
     /// Optional legacy or explicit `?api-version={version}` query parameter.
-    /// Omit (`None`) for pure Azure OpenAI v1 `/openai/v1/responses` endpoints.
+    /// Omit (`None`) for pure Azure `OpenAI` v1 `/openai/v1/responses` endpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub azure_api_version: Option<String>,
     /// Optional explicit Azure deployment name overriding both `deployment_name_map` and `model`.
@@ -236,6 +236,10 @@ const fn default_timeout_ms() -> u64 {
     DEFAULT_TIMEOUT_MS
 }
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "serde default for an `Option<u64>` field must return the field type"
+)]
 const fn default_continuation_ttl_ms() -> Option<u64> {
     Some(DEFAULT_CONTINUATION_TTL_MS)
 }
@@ -245,7 +249,7 @@ const fn default_true() -> bool {
 }
 
 impl AzureOpenAiResponsesConfig {
-    /// Create a configuration targeting an Azure OpenAI resource name
+    /// Create a configuration targeting an Azure `OpenAI` resource name
     /// (`https://{resource}.openai.azure.com/openai/v1/responses`) with secure defaults
     /// (`RedirectPolicy::DenyAll`, `AzureAuthKind::ApiKeyHeader`, SSE streaming enabled).
     pub fn from_resource(
@@ -279,7 +283,7 @@ impl AzureOpenAiResponsesConfig {
         }
     }
 
-    /// Create a configuration targeting an explicit Azure OpenAI base or Responses URL
+    /// Create a configuration targeting an explicit Azure `OpenAI` base or Responses URL
     /// with secure defaults (`RedirectPolicy::DenyAll`, `AzureAuthKind::ApiKeyHeader`,
     /// SSE streaming enabled).
     pub fn from_base_url(
@@ -406,7 +410,7 @@ impl AzureOpenAiResponsesConfig {
         resolve_deployment_name(self, model)
     }
 
-    /// Resolve and validate the Azure OpenAI Responses endpoint URL.
+    /// Resolve and validate the Azure `OpenAI` Responses endpoint URL.
     pub fn resolve_endpoint(&self) -> Result<Url, AzureError> {
         resolve_azure_endpoint(self)
     }
@@ -457,14 +461,15 @@ impl AzureOpenAiResponsesConfig {
     /// Derive the full [`ReplayCompatibilityKey`] scoping durable `ReplayAttachment`s
     /// and ephemeral `Continuation` validity (RFC-0001 §4.4 Slot 1).
     pub fn compatibility_key(&self) -> ReplayCompatibilityKey {
-        let endpoint = resolve_azure_endpoint(self)
-            .map(|u| u.to_string())
-            .unwrap_or_else(|_| {
+        let endpoint = resolve_azure_endpoint(self).map_or_else(
+            |_| {
                 self.azure_base_url
                     .clone()
                     .or_else(|| self.azure_resource_name.clone())
                     .unwrap_or_default()
-            });
+            },
+            |url| url.to_string(),
+        );
         ReplayCompatibilityKey {
             provider_impl: PROVIDER_MODULE_ID.to_owned(),
             api_family: AZURE_OPENAI_RESPONSES_API_FAMILY.to_owned(),
@@ -501,7 +506,7 @@ pub fn resolve_deployment_name(config: &AzureOpenAiResponsesConfig, model: &str)
     effective.to_owned()
 }
 
-/// Resolve and strictly validate the Azure OpenAI Responses endpoint URL.
+/// Resolve and strictly validate the Azure `OpenAI` Responses endpoint URL.
 ///
 /// Supports:
 /// - Azure v1 Responses endpoint derived from `azure_resource_name`:
@@ -530,7 +535,7 @@ pub fn resolve_azure_endpoint(config: &AzureOpenAiResponsesConfig) -> Result<Url
             AzureError::InvalidConfig(format!("invalid azure_base_url `{trimmed}`: {err}"))
         })?;
         validate_base_url_security(&parsed)?;
-        normalize_azure_responses_path(parsed)?
+        normalize_azure_responses_path(parsed)
     } else if let Some(ref raw_resource) = config.azure_resource_name {
         let resource = validate_azure_resource_name(raw_resource)?;
         let built = format!("https://{resource}.openai.azure.com/openai/v1/responses");
@@ -549,13 +554,16 @@ pub fn resolve_azure_endpoint(config: &AzureOpenAiResponsesConfig) -> Result<Url
         let api_version = validate_azure_api_version(raw_version)?;
         let existing_versions: Vec<String> = url
             .query_pairs()
-            .filter(|(k, _)| k.eq_ignore_ascii_case("api-version"))
-            .map(|(_, v)| v.into_owned())
+            .filter(|(key, _)| key.eq_ignore_ascii_case("api-version"))
+            .map(|(_, value)| value.into_owned())
             .collect();
         if existing_versions.is_empty() {
             url.query_pairs_mut()
                 .append_pair("api-version", api_version);
-        } else if existing_versions.iter().any(|v| v != api_version) {
+        } else if existing_versions
+            .iter()
+            .any(|version| version != api_version)
+        {
             return Err(AzureError::InvalidConfig(format!(
                 "conflicting api-version in azure_base_url ({existing_versions:?}) and azure_api_version (`{api_version}`)"
             )));
@@ -581,7 +589,7 @@ fn validate_azure_resource_name(raw: &str) -> Result<&str, AzureError> {
     }
     if !trimmed
         .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
     {
         return Err(AzureError::InvalidConfig(format!(
             "azure_resource_name `{trimmed}` may only contain ASCII letters, digits, and '-'"
@@ -600,7 +608,7 @@ fn validate_azure_api_version(raw: &str) -> Result<&str, AzureError> {
     if trimmed.contains("..")
         || !trimmed
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
     {
         return Err(AzureError::InvalidConfig(format!(
             "azure_api_version `{trimmed}` contains invalid characters"
@@ -613,8 +621,7 @@ fn validate_raw_url_path_no_traversal(raw: &str) -> Result<(), AzureError> {
     if let Some(after_scheme) = raw.split_once("://").map(|(_, rest)| rest) {
         let path_and_more = after_scheme
             .find('/')
-            .map(|idx| &after_scheme[idx..])
-            .unwrap_or("");
+            .map_or("", |idx| after_scheme.split_at(idx).1);
         let raw_path = path_and_more.split(['?', '#']).next().unwrap_or("");
         let lower = raw_path.to_ascii_lowercase();
         if raw_path.split('/').any(|seg| seg == "..")
@@ -668,14 +675,14 @@ fn validate_base_url_security(url: &Url) -> Result<(), AzureError> {
     }
 
     // RFC-0001 R19: Strictly reject any embedded credential query parameters fail-closed.
-    for (k, _) in url.query_pairs() {
-        let lower = k.to_ascii_lowercase();
+    for (key, _) in url.query_pairs() {
+        let lower = key.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
             "api-key" | "api_key" | "apikey" | "key" | "access_token" | "token" | "authorization"
         ) {
             return Err(AzureError::InvalidConfig(format!(
-                "Azure endpoint URL must NOT embed credential query parameter `{k}`; use opaque SecretHandleId"
+                "Azure endpoint URL must NOT embed credential query parameter `{key}`; use opaque SecretHandleId"
             )));
         }
     }
@@ -694,7 +701,7 @@ fn validate_base_url_security(url: &Url) -> Result<(), AzureError> {
     Ok(())
 }
 
-fn normalize_azure_responses_path(mut url: Url) -> Result<Url, AzureError> {
+fn normalize_azure_responses_path(mut url: Url) -> Url {
     let trimmed_path = url.path().trim_end_matches('/');
     let normalized = if trimmed_path.is_empty() {
         "/openai/v1/responses".to_owned()
@@ -704,7 +711,7 @@ fn normalize_azure_responses_path(mut url: Url) -> Result<Url, AzureError> {
         format!("{trimmed_path}/responses")
     };
     url.set_path(&normalized);
-    Ok(url)
+    url
 }
 
 /// Snapshot of runtime fencing epochs stamped onto every [`oms_contracts::HttpBrokerRequest`].
@@ -751,6 +758,10 @@ impl EpochProvider for StaticEpochProvider {
 
 /// Thread-safe mutable epoch provider suitable for live `oms-runtime` integration.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "fields mirror the `EpochSnapshot` epoch names"
+)]
 pub struct AtomicEpochProvider {
     lease_epoch: AtomicU64,
     policy_epoch: AtomicU64,
@@ -805,8 +816,9 @@ impl Clock for SystemClock {
     fn now_unix_ms(&self) -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(0)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+            })
     }
 }
 

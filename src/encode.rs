@@ -1,4 +1,4 @@
-//! Azure OpenAI Responses API request encoding with Valid Continuation Mode,
+//! Azure `OpenAI` Responses API request encoding with Valid Continuation Mode,
 //! Scenario 12 Canonical Full-History Fallback Mode, Azure deployment-name routing,
 //! reasoning effort, and service-tier support (RFC-0001 v5 §4.4 Slot 1, R9–R11, B4, Scenario 12).
 //!
@@ -98,7 +98,7 @@ impl<'a> EncodeOptions<'a> {
     }
 }
 
-/// Selected replay strategy for an encoded Azure OpenAI Responses request.
+/// Selected replay strategy for an encoded Azure `OpenAI` Responses request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestReplayStrategy {
     /// Incremental continuation using `previous_response_id` + delta items only.
@@ -125,11 +125,11 @@ pub enum FallbackReason {
 /// Output of [`encode_azure_responses_request`] / [`encode_azure_responses_request_with_options`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct EncodedResponsesRequest {
-    /// Validated Azure OpenAI Responses endpoint URL.
+    /// Validated Azure `OpenAI` Responses endpoint URL.
     pub endpoint_url: String,
     /// Resolved Azure deployment name placed into `body["model"]`.
     pub deployment_name: String,
-    /// Serialized Azure OpenAI Responses JSON request body.
+    /// Serialized Azure `OpenAI` Responses JSON request body.
     pub body: Value,
     /// Whether incremental continuation or full canonical fallback was selected.
     pub strategy: RequestReplayStrategy,
@@ -173,8 +173,11 @@ pub fn compute_projection_digest(
     let compat_key = config.compatibility_key();
     let deployment_name = resolve_deployment_name(config, effective_model(config, plan));
 
-    let msg_by_id: HashMap<u64, &CanonicalMessage> =
-        plan.messages.iter().map(|m| (m.entry_id, m)).collect();
+    let msg_by_id: HashMap<u64, &CanonicalMessage> = plan
+        .messages
+        .iter()
+        .map(|msg| (msg.entry_id, msg))
+        .collect();
 
     let covered_msgs: Vec<Value> = covered_entries
         .iter()
@@ -198,11 +201,11 @@ pub fn compute_projection_digest(
     let tools_fingerprint: Vec<Value> = plan
         .tools
         .iter()
-        .map(|t| {
+        .map(|tool| {
             json!({
-                "tool_id": t.tool_id,
-                "description": t.description,
-                "input_schema_json": t.input_schema_json,
+                "tool_id": tool.tool_id,
+                "description": tool.description,
+                "input_schema_json": tool.input_schema_json,
             })
         })
         .collect();
@@ -210,9 +213,9 @@ pub fn compute_projection_digest(
     let mut prefix_receipts: Vec<&InjectionReceipt> = plan
         .rendered_contributions
         .iter()
-        .filter(|r| {
+        .filter(|receipt| {
             matches!(
-                r.placement,
+                receipt.placement,
                 PromptRegion::SystemInstructions
                     | PromptRegion::ToolDefs
                     | PromptRegion::SessionStartMemory
@@ -220,16 +223,16 @@ pub fn compute_projection_digest(
             )
         })
         .collect();
-    prefix_receipts.sort_by(|a, b| {
+    prefix_receipts.sort_by(|left, right| {
         (
-            a.placement,
-            a.ordering_key.as_str(),
-            a.injection_id.as_str(),
+            left.placement,
+            left.ordering_key.as_str(),
+            left.injection_id.as_str(),
         )
             .cmp(&(
-                b.placement,
-                b.ordering_key.as_str(),
-                b.injection_id.as_str(),
+                right.placement,
+                right.ordering_key.as_str(),
+                right.injection_id.as_str(),
             ))
     });
     let receipts_fingerprint: Vec<Value> = prefix_receipts
@@ -266,7 +269,7 @@ fn receipt_immutable_fingerprint(receipt: &InjectionReceipt) -> Value {
     })
 }
 
-/// Encode a frozen [`ProviderRequestPlan`] into an Azure OpenAI Responses API JSON request.
+/// Encode a frozen [`ProviderRequestPlan`] into an Azure `OpenAI` Responses API JSON request.
 ///
 /// Convenience wrapper around [`encode_azure_responses_request_with_options`].
 pub fn encode_azure_responses_request(
@@ -277,7 +280,7 @@ pub fn encode_azure_responses_request(
     encode_azure_responses_request_with_options(config, plan, &EncodeOptions::new(now_unix_ms))
 }
 
-/// Encode a frozen [`ProviderRequestPlan`] into an Azure OpenAI Responses API JSON request
+/// Encode a frozen [`ProviderRequestPlan`] into an Azure `OpenAI` Responses API JSON request
 /// with explicit encoding options (connection epoch check, Scenario 12 fallback flag, and
 /// optional contribution resolver).
 pub fn encode_azure_responses_request_with_options(
@@ -290,7 +293,7 @@ pub fn encode_azure_responses_request_with_options(
     let deployment_name = resolve_deployment_name(config, effective_model(config, plan));
 
     let compat_key = config.compatibility_key();
-    let covered_entries: Vec<u64> = plan.messages.iter().map(|m| m.entry_id).collect();
+    let covered_entries: Vec<u64> = plan.messages.iter().map(|msg| msg.entry_id).collect();
     let next_projection_digest = compute_projection_digest(config, plan, &covered_entries);
 
     // Build global lookup of host-owned LogicalCallId -> ProviderCallId across the entire
@@ -353,9 +356,8 @@ pub fn encode_azure_responses_request_with_options(
     let initial_expected_calls = if delta_start > 0 {
         plan.messages
             .get(delta_start - 1)
-            .filter(|m| m.role == MessageRole::Assistant)
-            .map(extract_host_call_order)
-            .unwrap_or_default()
+            .filter(|msg| msg.role == MessageRole::Assistant)
+            .map_or_default(extract_host_call_order)
     } else {
         Vec::new()
     };
@@ -372,6 +374,10 @@ pub fn encode_azure_responses_request_with_options(
         }
     }
 
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "delta_start is 0 or an index `evaluate_continuation` bounded by the message count"
+    )]
     let slice = &plan.messages[delta_start..];
     encode_message_slice(
         slice,
@@ -457,7 +463,7 @@ fn evaluate_continuation(
         .previous_response_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|text| !text.is_empty())
         .ok_or(FallbackReason::MissingPreviousResponseId)?;
 
     if let Some(expires_at) = cont.expires_at_unix_ms {
@@ -475,8 +481,8 @@ fn evaluate_continuation(
     if cont.acknowledged_input.is_empty() || plan.messages.len() < cont.acknowledged_input.len() {
         return Err(FallbackReason::AcknowledgedPrefixMismatch);
     }
-    for (idx, expected_entry_id) in cont.acknowledged_input.iter().enumerate() {
-        if plan.messages[idx].entry_id != *expected_entry_id {
+    for (msg, expected_entry_id) in plan.messages.iter().zip(&cont.acknowledged_input) {
+        if msg.entry_id != *expected_entry_id {
             return Err(FallbackReason::AcknowledgedPrefixMismatch);
         }
     }
@@ -500,22 +506,30 @@ fn evaluate_continuation(
     }
 
     let mut delta_start = cont.acknowledged_input.len();
-    let last_ack_is_assistant = plan.messages[delta_start - 1].role == MessageRole::Assistant;
+    let last_ack_is_assistant = plan
+        .messages
+        .get(delta_start - 1)
+        .ok_or(FallbackReason::AcknowledgedPrefixMismatch)?
+        .role
+        == MessageRole::Assistant;
     if !last_ack_is_assistant
         && plan
             .messages
             .get(delta_start)
-            .is_some_and(|m| m.role == MessageRole::Assistant)
+            .is_some_and(|msg| msg.role == MessageRole::Assistant)
     {
         delta_start += 1;
     }
 
-    let delta = &plan.messages[delta_start..];
+    let delta = plan
+        .messages
+        .get(delta_start..)
+        .ok_or(FallbackReason::EmptyDelta)?;
     if delta.is_empty() {
         return Err(FallbackReason::EmptyDelta);
     }
 
-    if delta.iter().any(|m| m.role == MessageRole::Assistant) {
+    if delta.iter().any(|msg| msg.role == MessageRole::Assistant) {
         return Err(FallbackReason::StaleTurnLag);
     }
 
@@ -533,16 +547,16 @@ fn collect_extra_contributions(
     };
 
     let mut ordered: Vec<&InjectionReceipt> = plan.rendered_contributions.iter().collect();
-    ordered.sort_by(|a, b| {
+    ordered.sort_by(|left, right| {
         (
-            a.placement,
-            a.ordering_key.as_str(),
-            a.injection_id.as_str(),
+            left.placement,
+            left.ordering_key.as_str(),
+            left.injection_id.as_str(),
         )
             .cmp(&(
-                b.placement,
-                b.ordering_key.as_str(),
-                b.injection_id.as_str(),
+                right.placement,
+                right.ordering_key.as_str(),
+                right.injection_id.as_str(),
             ))
     });
 
@@ -592,8 +606,8 @@ fn build_instructions(
     system_contributions: &[String],
 ) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();
-    if let Some(s) = override_str.map(str::trim).filter(|s| !s.is_empty()) {
-        parts.push(s);
+    if let Some(text) = override_str.map(str::trim).filter(|text| !text.is_empty()) {
+        parts.push(text);
     }
     for contrib in system_contributions {
         let trimmed = contrib.trim();
@@ -608,7 +622,7 @@ fn build_instructions(
     }
 }
 
-/// Map a canonical [`ToolDescriptor`] to an Azure OpenAI Responses function tool definition.
+/// Map a canonical [`ToolDescriptor`] to an Azure `OpenAI` Responses function tool definition.
 pub fn encode_tool_descriptor(desc: &ToolDescriptor) -> Value {
     json!({
         "type": "function",
@@ -638,20 +652,22 @@ fn encode_message_slice(
     out_items: &mut Vec<Value>,
 ) -> Result<(), AzureError> {
     let mut idx = 0;
-    while idx < messages.len() {
-        let msg = &messages[idx];
+    while let Some(msg) = messages.get(idx) {
         match msg.role {
             MessageRole::System | MessageRole::Developer | MessageRole::User => {
                 let role_str = match msg.role {
                     MessageRole::System => "system",
                     MessageRole::Developer => "developer",
-                    MessageRole::User => "user",
-                    _ => unreachable!(),
+                    _ => "user",
                 };
                 let mut content_parts: Vec<Value> = Vec::new();
                 let mut inline_tool_results: Vec<&ToolResultBlock> = Vec::new();
 
                 for block in &msg.content {
+                    #[expect(
+                        clippy::match_same_arms,
+                        reason = "reasoning is dropped by its own security rule, not with tool calls"
+                    )]
                     match block {
                         ContentBlock::Text { text } => {
                             content_parts.push(json!({ "type": "input_text", "text": text }));
@@ -689,7 +705,7 @@ fn encode_message_slice(
                             inline_tool_results.push(result);
                         }
                         ContentBlock::ToolCall(_) => {}
-                    }
+                    };
                 }
 
                 if !content_parts.is_empty() {
@@ -716,6 +732,10 @@ fn encode_message_slice(
                 let mut function_calls: Vec<&ToolCallSpec> = Vec::new();
 
                 for block in &msg.content {
+                    #[expect(
+                        clippy::match_same_arms,
+                        reason = "reasoning is dropped by its own security rule, not with other blocks"
+                    )]
                     match block {
                         ContentBlock::Text { text } if !text.is_empty() => {
                             text_parts.push(json!({ "type": "output_text", "text": text }));
@@ -748,7 +768,7 @@ fn encode_message_slice(
                             }));
                         }
                         ContentBlock::ImageRef { .. } | ContentBlock::ToolResult(_) => {}
-                    }
+                    };
                 }
 
                 if !text_parts.is_empty() {
@@ -764,7 +784,7 @@ fn encode_message_slice(
                         .provider_call_id
                         .as_ref()
                         .map(|id| id.as_str().trim())
-                        .filter(|s| !s.is_empty())
+                        .filter(|text| !text.is_empty())
                         .ok_or_else(|| AzureError::MalformedNativeCorrelation {
                             kind: MalformedCorrelationKind::MissingOrEmptyCallId,
                             logical_call_ids: vec![spec.logical_call_id],
@@ -776,7 +796,7 @@ fn encode_message_slice(
                         })?;
 
                     let arguments_str = serde_json::to_string(&spec.arguments_json)
-                        .map_err(|e| AzureError::Json(e.to_string()))?;
+                        .map_err(|err| AzureError::Json(err.to_string()))?;
 
                     out_items.push(json!({
                         "type": "function_call",
@@ -791,8 +811,11 @@ fn encode_message_slice(
 
             MessageRole::Tool => {
                 let mut grouped_results: Vec<&ToolResultBlock> = Vec::new();
-                while idx < messages.len() && messages[idx].role == MessageRole::Tool {
-                    for block in &messages[idx].content {
+                while let Some(tool_msg) = messages
+                    .get(idx)
+                    .filter(|next| next.role == MessageRole::Tool)
+                {
+                    for block in &tool_msg.content {
                         if let ContentBlock::ToolResult(result) = block {
                             grouped_results.push(result);
                         }
@@ -826,7 +849,7 @@ fn emit_ordered_tool_results(
             .as_ref()
             .or_else(|| call_id_by_logical.get(&result.logical_call_id))
             .map(|id| id.as_str().trim().to_owned())
-            .filter(|s| !s.is_empty())
+            .filter(|text| !text.is_empty())
             .ok_or_else(|| AzureError::MalformedNativeCorrelation {
                 kind: MalformedCorrelationKind::MissingOrEmptyCallId,
                 logical_call_ids: vec![result.logical_call_id],

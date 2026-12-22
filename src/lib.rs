@@ -1,4 +1,4 @@
-//! `oms-provider-azure` — Azure OpenAI Responses API Provider for OMS v2 (Slot 1,
+//! `oms-provider-azure` — Azure `OpenAI` Responses API Provider for OMS v2 (Slot 1,
 //! RFC-0001 v5 §§4.3, 4.4 Slot 1, R9–R11, R19, B4, B5, Scenarios 2 & 12).
 //!
 //! # Key Guarantees

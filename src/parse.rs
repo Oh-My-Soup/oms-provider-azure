@@ -1,4 +1,4 @@
-//! Azure OpenAI Responses incremental UTF-8-safe SSE streaming parser, non-streaming
+//! Azure `OpenAI` Responses incremental UTF-8-safe SSE streaming parser, non-streaming
 //! JSON fallback parser, and RFC-0001 B4 native `(call_id, item_id)` correlation
 //! enforcement (Scenario 2).
 
@@ -55,9 +55,9 @@ pub struct AzureReplayPayload {
 /// Determine whether an HTTP response should be parsed as Server-Sent Events (SSE)
 /// versus non-streaming JSON fallback.
 pub fn is_sse_response(headers: &BTreeMap<String, String>, body: &[u8]) -> bool {
-    for (k, v) in headers {
-        if k.eq_ignore_ascii_case("content-type") {
-            let lower = v.to_ascii_lowercase();
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("content-type") {
+            let lower = value.to_ascii_lowercase();
             if lower.contains("text/event-stream") {
                 return true;
             }
@@ -117,7 +117,7 @@ struct StreamAccumulator {
 
 impl StreamAccumulator {
     fn next_free_index(&self) -> usize {
-        self.items.keys().next_back().map_or(0, |k| k + 1)
+        self.items.keys().next_back().map_or(0, |last| last + 1)
     }
 
     fn resolve_index(&self, output_index: Option<usize>, item_id: Option<&str>) -> Option<usize> {
@@ -128,7 +128,7 @@ impl StreamAccumulator {
     }
 }
 
-/// Incremental, byte-buffered SSE parser for Azure OpenAI Responses streams.
+/// Incremental, byte-buffered SSE parser for Azure `OpenAI` Responses streams.
 ///
 /// Buffers raw network bytes up to ASCII newline (`\n`) boundaries before decoding UTF-8,
 /// guaranteeing that multi-byte UTF-8 characters (CJK, emoji, accented glyphs) split
@@ -165,18 +165,18 @@ impl AzureSseParser {
         self.pending_line_bytes.extend_from_slice(chunk);
 
         let mut cursor = 0usize;
-        while let Some(rel_nl) = self.pending_line_bytes[cursor..]
-            .iter()
-            .position(|&b| b == b'\n')
-        {
+        while let Some(pending) = self.pending_line_bytes.get(cursor..) {
+            let Some(rel_nl) = pending.iter().position(|&byte| byte == b'\n') else {
+                break;
+            };
             let nl_idx = cursor + rel_nl;
-            let mut line_bytes = &self.pending_line_bytes[cursor..nl_idx];
-            if line_bytes.ends_with(b"\r") {
-                line_bytes = &line_bytes[..line_bytes.len() - 1];
+            let (mut line_bytes, _) = pending.split_at(rel_nl);
+            if let Some(stripped) = line_bytes.strip_suffix(b"\r") {
+                line_bytes = stripped;
             }
             let line = std::str::from_utf8(line_bytes)
-                .map_err(|e| {
-                    AzureError::MalformedResponse(format!("SSE line is not valid UTF-8: {e}"))
+                .map_err(|err| {
+                    AzureError::MalformedResponse(format!("SSE line is not valid UTF-8: {err}"))
                 })?
                 .to_owned();
             cursor = nl_idx + 1;
@@ -206,8 +206,10 @@ impl AzureSseParser {
             if tail.ends_with(b"\r") {
                 tail.pop();
             }
-            let line = std::str::from_utf8(&tail).map_err(|e| {
-                AzureError::MalformedResponse(format!("trailing SSE line is not valid UTF-8: {e}"))
+            let line = std::str::from_utf8(&tail).map_err(|err| {
+                AzureError::MalformedResponse(format!(
+                    "trailing SSE line is not valid UTF-8: {err}"
+                ))
             })?;
             let _ = self.process_line(line, ctx, id_alloc, event_tx).await?;
         }
@@ -279,7 +281,7 @@ impl AzureSseParser {
     }
 }
 
-/// Parse an Azure OpenAI Responses Server-Sent Events (`text/event-stream`) stream from
+/// Parse an Azure `OpenAI` Responses Server-Sent Events (`text/event-stream`) stream from
 /// an arbitrary sequence of byte chunks (safely reassembling split UTF-8 codepoints).
 pub async fn parse_responses_chunks<I, B>(
     chunks: I,
@@ -303,7 +305,7 @@ where
     parser.finish(ctx, id_alloc, event_tx).await
 }
 
-/// Parse a complete Azure OpenAI Responses Server-Sent Events (`text/event-stream`) payload,
+/// Parse a complete Azure `OpenAI` Responses Server-Sent Events (`text/event-stream`) payload,
 /// emitting canonical [`ProviderEvent`]s onto `event_tx` and enforcing RFC-0001 B4
 /// native `(call_id, item_id)` correlation invariants before emitting any `ToolCallProposed`
 /// or `Completed`.
@@ -314,6 +316,18 @@ pub async fn parse_responses_stream(
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, AzureError> {
     parse_responses_chunks([sse_bytes], ctx, id_alloc, event_tx).await
+}
+
+fn parse_output_index(payload: &Value) -> Result<Option<usize>, AzureError> {
+    payload
+        .get("output_index")
+        .and_then(Value::as_u64)
+        .map(|raw| {
+            usize::try_from(raw).map_err(|_| {
+                AzureError::MalformedResponse(format!("output_index {raw} is out of range"))
+            })
+        })
+        .transpose()
 }
 
 async fn process_sse_frame(
@@ -337,7 +351,7 @@ async fn process_sse_frame(
     }
 
     let payload: Value = serde_json::from_str(trimmed)
-        .map_err(|e| AzureError::MalformedResponse(format!("invalid SSE JSON frame: {e}")))?;
+        .map_err(|err| AzureError::MalformedResponse(format!("invalid SSE JSON frame: {err}")))?;
     acc.seen_any_event = true;
 
     let event_type = payload
@@ -352,7 +366,7 @@ async fn process_sse_frame(
             if let Some(id) = payload
                 .pointer("/response/id")
                 .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
+                .filter(|text| !text.trim().is_empty())
             {
                 acc.response_id = Some(id.to_owned());
             }
@@ -362,11 +376,7 @@ async fn process_sse_frame(
         "response.output_text.delta" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
-            let output_index = payload
-                .get("output_index")
-                .and_then(Value::as_u64)
-                .map(|v| v as usize)
-                .unwrap_or(0);
+            let output_index = parse_output_index(&payload)?.unwrap_or(0);
             if let Some(item_id) = payload.get("item_id").and_then(Value::as_str) {
                 acc.item_id_to_index
                     .entry(item_id.to_owned())
@@ -398,16 +408,12 @@ async fn process_sse_frame(
         "response.output_text.done" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
             if let Some(full_text) = payload.get("text").and_then(Value::as_str) {
-                let output_index = payload
-                    .get("output_index")
-                    .and_then(Value::as_u64)
-                    .map(|v| v as usize)
-                    .unwrap_or(0);
+                let output_index = parse_output_index(&payload)?.unwrap_or(0);
                 match acc.items.entry(output_index) {
                     std::collections::btree_map::Entry::Occupied(mut occ) => {
                         if let OutputItemState::Text { text } = occ.get_mut() {
                             if text.is_empty() && !full_text.is_empty() {
-                                *text = full_text.to_owned();
+                                full_text.clone_into(text);
                             }
                         }
                     }
@@ -424,11 +430,8 @@ async fn process_sse_frame(
             ensure_acknowledged(acc, ctx, event_tx).await?;
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             if !delta.is_empty() {
-                let output_index = payload
-                    .get("output_index")
-                    .and_then(Value::as_u64)
-                    .map(|v| v as usize)
-                    .unwrap_or_else(|| acc.next_free_index());
+                let output_index =
+                    parse_output_index(&payload)?.unwrap_or_else(|| acc.next_free_index());
                 match acc.items.entry(output_index) {
                     std::collections::btree_map::Entry::Occupied(mut occ) => {
                         if let OutputItemState::Reasoning { text, .. } = occ.get_mut() {
@@ -455,16 +458,13 @@ async fn process_sse_frame(
         "response.reasoning_summary_text.done" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
             if let Some(full_text) = payload.get("text").and_then(Value::as_str) {
-                let output_index = payload
-                    .get("output_index")
-                    .and_then(Value::as_u64)
-                    .map(|v| v as usize)
-                    .unwrap_or_else(|| acc.next_free_index());
+                let output_index =
+                    parse_output_index(&payload)?.unwrap_or_else(|| acc.next_free_index());
                 match acc.items.entry(output_index) {
                     std::collections::btree_map::Entry::Occupied(mut occ) => {
                         if let OutputItemState::Reasoning { text, .. } = occ.get_mut() {
                             if text.is_empty() && !full_text.is_empty() {
-                                *text = full_text.to_owned();
+                                full_text.clone_into(text);
                             }
                         }
                     }
@@ -491,8 +491,7 @@ async fn process_sse_frame(
             let msg = payload
                 .get("refusal")
                 .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| std::mem::take(&mut acc.refusal_buf));
+                .map_or_else(|| std::mem::take(&mut acc.refusal_buf), ToOwned::to_owned);
             acc.had_refusal = true;
             send_event(
                 event_tx,
@@ -506,11 +505,8 @@ async fn process_sse_frame(
 
         "response.output_item.added" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
-            let output_index = payload
-                .get("output_index")
-                .and_then(Value::as_u64)
-                .map(|v| v as usize)
-                .unwrap_or_else(|| acc.next_free_index());
+            let output_index =
+                parse_output_index(&payload)?.unwrap_or_else(|| acc.next_free_index());
             if let Some(item) = payload.get("item") {
                 ingest_output_item(acc, output_index, item, id_alloc, false)?;
             }
@@ -519,10 +515,7 @@ async fn process_sse_frame(
         "response.function_call_arguments.delta" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
-            let output_index = payload
-                .get("output_index")
-                .and_then(Value::as_u64)
-                .map(|v| v as usize);
+            let output_index = parse_output_index(&payload)?;
             let item_id = payload.get("item_id").and_then(Value::as_str);
 
             if let Some(idx) = acc.resolve_index(output_index, item_id) {
@@ -545,10 +538,7 @@ async fn process_sse_frame(
 
         "response.function_call_arguments.done" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
-            let output_index = payload
-                .get("output_index")
-                .and_then(Value::as_u64)
-                .map(|v| v as usize);
+            let output_index = parse_output_index(&payload)?;
             let item_id = payload.get("item_id").and_then(Value::as_str);
             let done_args = payload.get("arguments").and_then(Value::as_str);
             let done_name = payload.get("name").and_then(Value::as_str);
@@ -560,7 +550,7 @@ async fn process_sse_frame(
                     }
                     if let Some(name) = done_name {
                         if fc.tool_name.is_empty() {
-                            fc.tool_name = name.to_owned();
+                            name.clone_into(&mut fc.tool_name);
                         }
                     }
                 }
@@ -569,11 +559,8 @@ async fn process_sse_frame(
 
         "response.output_item.done" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
-            let output_index = payload
-                .get("output_index")
-                .and_then(Value::as_u64)
-                .map(|v| v as usize)
-                .unwrap_or_else(|| acc.next_free_index());
+            let output_index =
+                parse_output_index(&payload)?.unwrap_or_else(|| acc.next_free_index());
             if let Some(item) = payload.get("item") {
                 ingest_output_item(acc, output_index, item, id_alloc, true)?;
             }
@@ -604,7 +591,7 @@ async fn process_sse_frame(
     Ok(false)
 }
 
-/// Parse a non-streaming Azure OpenAI Responses JSON body (`application/json`), emitting
+/// Parse a non-streaming Azure `OpenAI` Responses JSON body (`application/json`), emitting
 /// canonical [`ProviderEvent`]s and applying identical B4 correlation enforcement.
 pub async fn parse_responses_body(
     json_bytes: &[u8],
@@ -612,8 +599,9 @@ pub async fn parse_responses_body(
     id_alloc: &LogicalCallIdAllocator,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, AzureError> {
-    let payload: Value = serde_json::from_slice(json_bytes)
-        .map_err(|e| AzureError::MalformedResponse(format!("invalid JSON response body: {e}")))?;
+    let payload: Value = serde_json::from_slice(json_bytes).map_err(|err| {
+        AzureError::MalformedResponse(format!("invalid JSON response body: {err}"))
+    })?;
 
     if !payload.is_object() {
         return Err(AzureError::MalformedResponse(
@@ -621,7 +609,8 @@ pub async fn parse_responses_body(
         ));
     }
 
-    if payload.get("error").is_some_and(|e| !e.is_null()) && payload.get("output").is_none() {
+    if payload.get("error").is_some_and(|error| !error.is_null()) && payload.get("output").is_none()
+    {
         let (code, message) = extract_error_fields(payload.get("error"), "Azure OpenAI API error");
         return Err(AzureError::ProviderResponseFailed { code, message });
     }
@@ -646,7 +635,7 @@ async fn ingest_response_object(
     if let Some(id) = response
         .get("id")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+        .filter(|text| !text.trim().is_empty())
     {
         acc.response_id = Some(id.to_owned());
     }
@@ -703,7 +692,7 @@ async fn ingest_response_object(
             let item_id_opt = item
                 .get("id")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
+                .filter(|text| !text.is_empty());
             let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
             let target_idx = if let Some(existing_idx) =
                 item_id_opt.and_then(|id| acc.item_id_to_index.get(id).copied())
@@ -778,65 +767,63 @@ fn ingest_output_item(
                 .to_owned();
             let raw_args = item.get("arguments").and_then(Value::as_str);
 
-            match acc.items.get_mut(&output_index) {
-                Some(OutputItemState::FunctionCall(existing)) => {
-                    if existing
-                        .raw_call_id
-                        .as_deref()
-                        .unwrap_or("")
-                        .trim()
-                        .is_empty()
-                    {
-                        if let Some(cid) = raw_call_id {
-                            existing.raw_call_id = Some(cid);
-                        }
-                    }
-                    if existing
-                        .raw_item_id
-                        .as_deref()
-                        .unwrap_or("")
-                        .trim()
-                        .is_empty()
-                    {
-                        if let Some(iid) = raw_item_id {
-                            existing.raw_item_id = Some(iid);
-                        }
-                    }
-                    if existing.tool_name.is_empty() && !tool_name.is_empty() {
-                        existing.tool_name = tool_name;
-                    }
-                    if is_final {
-                        if let Some(args) = raw_args {
-                            existing.final_arguments = Some(args.to_owned());
-                        }
-                    } else if let Some(args) = raw_args {
-                        if existing.arguments_buf.is_empty() && !args.is_empty() {
-                            existing.arguments_buf = args.to_owned();
-                        }
+            if let Some(OutputItemState::FunctionCall(existing)) = acc.items.get_mut(&output_index)
+            {
+                if existing
+                    .raw_call_id
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty()
+                {
+                    if let Some(cid) = raw_call_id {
+                        existing.raw_call_id = Some(cid);
                     }
                 }
-                _ => {
-                    let logical_call_id = id_alloc.allocate()?;
-                    acc.items.insert(
-                        output_index,
-                        OutputItemState::FunctionCall(PendingFunctionCall {
-                            logical_call_id,
-                            raw_call_id,
-                            raw_item_id,
-                            tool_name,
-                            arguments_buf: if is_final {
-                                String::new()
-                            } else {
-                                raw_args.unwrap_or("").to_owned()
-                            },
-                            final_arguments: if is_final {
-                                raw_args.map(ToOwned::to_owned)
-                            } else {
-                                None
-                            },
-                        }),
-                    );
+                if existing
+                    .raw_item_id
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty()
+                {
+                    if let Some(iid) = raw_item_id {
+                        existing.raw_item_id = Some(iid);
+                    }
                 }
+                if existing.tool_name.is_empty() && !tool_name.is_empty() {
+                    existing.tool_name = tool_name;
+                }
+                if is_final {
+                    if let Some(args) = raw_args {
+                        existing.final_arguments = Some(args.to_owned());
+                    }
+                } else if let Some(args) = raw_args {
+                    if existing.arguments_buf.is_empty() && !args.is_empty() {
+                        args.clone_into(&mut existing.arguments_buf);
+                    }
+                }
+            } else {
+                let logical_call_id = id_alloc.allocate()?;
+                acc.items.insert(
+                    output_index,
+                    OutputItemState::FunctionCall(PendingFunctionCall {
+                        logical_call_id,
+                        raw_call_id,
+                        raw_item_id,
+                        tool_name,
+                        arguments_buf: if is_final {
+                            String::new()
+                        } else {
+                            raw_args.unwrap_or("").to_owned()
+                        },
+                        final_arguments: if is_final {
+                            raw_args.map(ToOwned::to_owned)
+                        } else {
+                            None
+                        },
+                    }),
+                );
             }
         }
 
@@ -846,10 +833,10 @@ fn ingest_output_item(
                 for part in content_arr {
                     if matches!(
                         part.get("type").and_then(Value::as_str),
-                        Some("output_text") | Some("text")
+                        Some("output_text" | "text")
                     ) {
-                        if let Some(t) = part.get("text").and_then(Value::as_str) {
-                            extracted_text.push_str(t);
+                        if let Some(part_text) = part.get("text").and_then(Value::as_str) {
+                            extracted_text.push_str(part_text);
                         }
                     }
                 }
@@ -874,11 +861,11 @@ fn ingest_output_item(
             let mut reasoning_text = String::new();
             if let Some(summary_arr) = item.get("summary").and_then(Value::as_array) {
                 for part in summary_arr {
-                    if let Some(t) = part.get("text").and_then(Value::as_str) {
+                    if let Some(part_text) = part.get("text").and_then(Value::as_str) {
                         if !reasoning_text.is_empty() {
                             reasoning_text.push('\n');
                         }
-                        reasoning_text.push_str(t);
+                        reasoning_text.push_str(part_text);
                     }
                 }
             }
@@ -916,17 +903,14 @@ fn ingest_output_item(
         | "code_interpreter_call"
         | "computer_call"
         | "image_generation_call" => {
-            if !acc.items.contains_key(&output_index) {
+            if let std::collections::btree_map::Entry::Vacant(vac) = acc.items.entry(output_index) {
                 let logical_call_id = id_alloc.allocate()?;
-                acc.items.insert(
-                    output_index,
-                    OutputItemState::ProviderCall {
-                        logical_call_id,
-                        provider_item_id: raw_item_id,
-                        tool_name: item_type.to_owned(),
-                        arguments_json: item.clone(),
-                    },
-                );
+                vac.insert(OutputItemState::ProviderCall {
+                    logical_call_id,
+                    provider_item_id: raw_item_id,
+                    tool_name: item_type.to_owned(),
+                    arguments_json: item.clone(),
+                });
             }
         }
 
@@ -966,7 +950,7 @@ async fn finalize_turn(
                     .raw_call_id
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .filter(|text| !text.is_empty())
                     .ok_or_else(|| AzureError::MalformedNativeCorrelation {
                         kind: MalformedCorrelationKind::MissingOrEmptyCallId,
                         logical_call_ids: vec![fc.logical_call_id],
@@ -976,12 +960,12 @@ async fn finalize_turn(
                             fc.tool_name, fc.logical_call_id
                         ),
                     })?;
-                let provider_call_id = ProviderCallId::new(native_call_id_str).map_err(|e| {
+                let provider_call_id = ProviderCallId::new(native_call_id_str).map_err(|err| {
                     AzureError::MalformedNativeCorrelation {
                         kind: MalformedCorrelationKind::MissingOrEmptyCallId,
                         logical_call_ids: vec![fc.logical_call_id],
                         native_call_id: Some(native_call_id_str.to_owned()),
-                        detail: format!("invalid native call_id: {e}"),
+                        detail: format!("invalid native call_id: {err}"),
                     }
                 })?;
 
@@ -989,7 +973,7 @@ async fn finalize_turn(
                     .raw_item_id
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .filter(|text| !text.is_empty())
                 {
                     Some(raw) => Some(ProviderItemId::new(raw)?),
                     None => None,
@@ -1003,9 +987,9 @@ async fn finalize_turn(
                 let arguments_json: Value = if raw_args.is_empty() {
                     json!({})
                 } else {
-                    serde_json::from_str(raw_args).map_err(|e| {
+                    serde_json::from_str(raw_args).map_err(|err| {
                         AzureError::MalformedResponse(format!(
-                            "invalid JSON arguments for tool `{}` ({}): {e}",
+                            "invalid JSON arguments for tool `{}` ({}): {err}",
                             fc.tool_name, fc.logical_call_id
                         ))
                     })?
@@ -1039,7 +1023,7 @@ async fn finalize_turn(
                 let item_id = match provider_item_id
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .filter(|text| !text.is_empty())
                 {
                     Some(raw) => Some(ProviderItemId::new(raw)?),
                     None => None,
@@ -1126,7 +1110,7 @@ fn validate_host_call_batch(items: &BTreeMap<usize, OutputItemState>) -> Result<
             .raw_call_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|text| !text.is_empty());
 
         let Some(native_id) = trimmed_opt else {
             return Err(AzureError::MalformedNativeCorrelation {
@@ -1214,7 +1198,7 @@ pub fn build_replay_attachments(
             correlations: Vec::new(),
         };
         let bytes =
-            serde_json::to_vec(&delta_payload).map_err(|e| AzureError::Json(e.to_string()))?;
+            serde_json::to_vec(&delta_payload).map_err(|err| AzureError::Json(err.to_string()))?;
         let digest = ContentDigest::sha256_of(&bytes);
         let payload_ref = BlobRef::new(format!("blob:sha256:{}", digest.as_hex()))?;
 
@@ -1239,7 +1223,7 @@ pub fn build_replay_attachments(
             correlations,
         };
         let bytes =
-            serde_json::to_vec(&corr_payload).map_err(|e| AzureError::Json(e.to_string()))?;
+            serde_json::to_vec(&corr_payload).map_err(|err| AzureError::Json(err.to_string()))?;
         let digest = ContentDigest::sha256_of(&bytes);
         let payload_ref = BlobRef::new(format!("blob:sha256:{}", digest.as_hex()))?;
 
@@ -1323,7 +1307,7 @@ fn extract_error_fields(err_val: Option<&Value>, default_msg: &str) -> (Option<S
     let message = val
         .get("message")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+        .filter(|text| !text.trim().is_empty())
         .unwrap_or(default_msg)
         .to_owned();
     (code, message)

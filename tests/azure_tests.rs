@@ -72,9 +72,9 @@ async fn read_http_request(stream: &mut TcpStream) -> CapturedHttpRequest {
     let mut content_length = 0usize;
 
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_owned();
+        if let Some((name, value)) = line.split_once(':') {
+            let key = name.trim().to_ascii_lowercase();
+            let val = value.trim().to_owned();
             if key == "content-length" {
                 content_length = val.parse::<usize>().unwrap_or(0);
             }
@@ -112,8 +112,11 @@ async fn write_http_response(
         "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
     );
-    for (k, v) in extra_headers {
-        head.push_str(&format!("{k}: {v}\r\n"));
+    for (name, value) in extra_headers {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes()).await.expect("write head");
@@ -528,8 +531,8 @@ async fn test_2_live_http_api_key_and_entra_bearer_multiturn_streaming() {
             res1.tool_calls[0].provider_item_id,
             Some(ProviderItemId::new("fc_az_1").unwrap())
         );
-        assert!(events1.iter().any(|e| matches!(
-            e,
+        assert!(events1.iter().any(|event| matches!(
+            event,
             ProviderEvent::ReasoningDelta { delta } if delta == "Planning file inspection."
         )));
 
@@ -801,8 +804,8 @@ async fn test_3_scenario_12_continuation_404_and_local_expiry_clean_fallback() {
 
     assert_eq!(res2.response_id.as_deref(), Some("az_resp_fallback_02"));
     assert_eq!(res2.finish_reason, ProviderFinishReason::Stop);
-    assert!(events2.iter().any(|e| matches!(
-        e,
+    assert!(events2.iter().any(|event| matches!(
+        event,
         ProviderEvent::TextDelta { delta } if delta.contains("canonical full history")
     )));
 
@@ -929,8 +932,8 @@ async fn test_4_b4_duplicate_and_missing_native_call_id_rejected_fail_closed() {
         }
         other => panic!("expected MalformedNativeCorrelation, got {other:?}"),
     }
-    assert!(!events_dup.iter().any(|e| matches!(
-        e,
+    assert!(!events_dup.iter().any(|event| matches!(
+        event,
         ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
     )));
 
@@ -963,8 +966,8 @@ async fn test_4_b4_duplicate_and_missing_native_call_id_rejected_fail_closed() {
             ..
         }
     ));
-    assert!(!events_miss.iter().any(|e| matches!(
-        e,
+    assert!(!events_miss.iter().any(|event| matches!(
+        event,
         ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
     )));
 
@@ -985,9 +988,9 @@ async fn test_4_b4_duplicate_and_missing_native_call_id_rejected_fail_closed() {
     assert!(matches!(
         err_fail,
         AzureError::ProviderResponseFailed {
-            code: Some(ref c),
+            code: Some(ref found),
             ..
-        } if c == "content_filter"
+        } if found == "content_filter"
     ));
 }
 
@@ -1162,8 +1165,8 @@ async fn test_6_utf8_multibyte_split_across_sse_chunks_lossless() {
     assert!(result.assistant_content.contains(&ContentBlock::Text {
         text: expected_text.to_owned(),
     }));
-    assert!(events.iter().any(|e| matches!(
-        e,
+    assert!(events.iter().any(|event| matches!(
+        event,
         ProviderEvent::TextDelta { delta } if delta == expected_text
     )));
 
@@ -1276,7 +1279,7 @@ fn test_7_oms_module_toml_manifest_contract_validation() {
     let net_caps: Vec<_> = iface
         .capabilities
         .iter()
-        .filter_map(|c| match c {
+        .filter_map(|capability| match capability {
             CapabilitySpec::NetworkConnect {
                 origin,
                 protocol,
@@ -1285,7 +1288,10 @@ fn test_7_oms_module_toml_manifest_contract_validation() {
             _ => None,
         })
         .collect();
-    assert!(!net_caps.is_empty());
+    assert_ne!(
+        net_caps,
+        [] as [(&str, NetworkProtocol, &RedirectPolicy); 0]
+    );
     for (_origin, proto, policy) in net_caps {
         assert_eq!(proto, NetworkProtocol::Https);
         assert_eq!(policy, &RedirectPolicy::DenyAll);
@@ -1295,7 +1301,7 @@ fn test_7_oms_module_toml_manifest_contract_validation() {
     let secret_handles: Vec<(&str, &str)> = iface
         .capabilities
         .iter()
-        .filter_map(|c| match c {
+        .filter_map(|capability| match capability {
             CapabilitySpec::SecretUse {
                 secret_handle,
                 operation,
@@ -1391,13 +1397,13 @@ async fn test_8_projection_constraints_and_six_identity_separation() {
         constraints
             .protected_spans
             .iter()
-            .any(|s| s.start_entry == 1 && s.end_entry == 1)
+            .any(|span| span.start_entry == 1 && span.end_entry == 1)
     );
     assert!(
         constraints
             .protected_spans
             .iter()
-            .any(|s| s.start_entry == 3 && s.end_entry == 4)
+            .any(|span| span.start_entry == 3 && span.end_entry == 4)
     );
     assert!(constraints.warm_prefix_boundaries.contains(&0));
     assert!(constraints.warm_prefix_boundaries.contains(&3));
@@ -1443,7 +1449,7 @@ async fn test_8_projection_constraints_and_six_identity_separation() {
     assert!(
         res.replay_attachments
             .iter()
-            .any(|a| a.replay_mode == ReplayMode::CorrelationMetadata)
+            .any(|attachment| attachment.replay_mode == ReplayMode::CorrelationMetadata)
     );
     assert!(res.continuation.is_some());
 }
