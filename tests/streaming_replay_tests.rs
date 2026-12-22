@@ -828,3 +828,30 @@ async fn a_stream_that_ends_too_early_is_an_error() {
     let (result, _) = run_body(&format!("data: {completed}")).await;
     assert_eq!(result.unwrap().response_id.as_deref(), Some("resp_1"));
 }
+
+#[tokio::test]
+async fn a_call_that_the_token_limit_cut_off_does_not_run() {
+    let run_call = |arguments: &str| {
+        let response = json!({
+            "id": "resp_1", "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [{
+                "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read_file",
+                "arguments": arguments
+            }]
+        });
+        async move { run_body(&response.to_string()).await }
+    };
+    for arguments in ["", "{\"path\":"] {
+        let (result, events) = run_call(arguments).await;
+        assert!(malformed(result).contains("inside the arguments"));
+        assert!(!has_finished(&events));
+    }
+
+    // The limit came after the last call was complete.
+    let (result, _) = run_call("{\"n\":1}").await;
+    assert_eq!(
+        result.unwrap().tool_calls[0].arguments_json,
+        json!({"n": 1})
+    );
+}

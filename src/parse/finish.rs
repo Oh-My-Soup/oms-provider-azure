@@ -10,6 +10,7 @@ use oms_contracts::{
 use oms_provider_support::{
     NativeCall, NativeCallIdFault, check_native_call_ids, store_verified_payload,
 };
+use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -109,6 +110,11 @@ pub(super) async fn finalize_turn(
     // RFC-0001 B4 / Scenario 2: Validate native `call_id` correlation across the ENTIRE
     // host-owned batch BEFORE emitting ANY `ToolCallProposed` or `Completed` event.
     validate_host_call_batch(&acc.items)?;
+    if acc.status.as_deref() == Some("incomplete") || acc.incomplete_reason.is_some() {
+        if let Some(OutputItemState::FunctionCall(fc)) = acc.items.values().next_back() {
+            reject_cut_off_call(&fc.tool_name, fc.arguments())?;
+        }
+    }
 
     let mut assistant_content: Vec<ContentBlock> = Vec::new();
     let mut tool_calls: Vec<ToolCallSpec> = Vec::new();
@@ -168,11 +174,7 @@ pub(super) async fn finalize_turn(
                     None => None,
                 };
 
-                let raw_args = fc
-                    .final_arguments
-                    .as_deref()
-                    .unwrap_or(fc.arguments_buf.as_str())
-                    .trim();
+                let raw_args = fc.arguments();
                 let arguments_json: Value = if raw_args.is_empty() {
                     json!({})
                 } else {
@@ -290,6 +292,20 @@ pub(super) async fn finalize_turn(
 
     send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
     Ok(result)
+}
+
+/// Refuse a reply that the token limit ended inside the arguments of its last call, so that the
+/// call never runs with a part of them.
+///
+/// Arguments are a JSON object, so a part of them is empty or not valid JSON.
+fn reject_cut_off_call(tool_name: &str, arguments: &str) -> Result<(), AzureError> {
+    if serde_json::from_str::<IgnoredAny>(arguments).is_ok() {
+        return Ok(());
+    }
+    Err(AzureError::MalformedResponse(format!(
+        "the token limit ended the reply inside the arguments of tool call `{}`, so no call was run",
+        scrub_error_label(tool_name)
+    )))
 }
 
 fn validate_host_call_batch(items: &BTreeMap<usize, OutputItemState>) -> Result<(), AzureError> {

@@ -48,6 +48,16 @@ pub(super) struct PendingFunctionCall {
     pub(super) final_arguments: Option<String>,
 }
 
+impl PendingFunctionCall {
+    /// JSON text of the arguments: the complete ones, or else the parts that arrived.
+    pub(super) fn arguments(&self) -> &str {
+        self.final_arguments
+            .as_deref()
+            .unwrap_or(&self.arguments_buf)
+            .trim()
+    }
+}
+
 #[derive(Debug, Default)]
 #[expect(
     clippy::struct_excessive_bools,
