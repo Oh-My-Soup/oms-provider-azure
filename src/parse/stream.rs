@@ -300,7 +300,7 @@ async fn process_sse_frame(
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             if !delta.is_empty() {
                 let output_index =
-                    parse_output_index(&payload)?.unwrap_or_else(|| acc.next_free_index());
+                    parse_output_index(&payload)?.map_or_else(|| acc.next_free_index(), Ok)?;
                 match acc.items.entry(output_index) {
                     std::collections::btree_map::Entry::Occupied(mut occ) => {
                         if let OutputItemState::Reasoning { text, .. } = occ.get_mut() {
@@ -329,7 +329,7 @@ async fn process_sse_frame(
             ensure_acknowledged(acc, ctx, event_tx).await?;
             if let Some(full_text) = payload.get("text").and_then(Value::as_str) {
                 let output_index =
-                    parse_output_index(&payload)?.unwrap_or_else(|| acc.next_free_index());
+                    parse_output_index(&payload)?.map_or_else(|| acc.next_free_index(), Ok)?;
                 match acc.items.entry(output_index) {
                     std::collections::btree_map::Entry::Occupied(mut occ) => {
                         if let OutputItemState::Reasoning { text, .. } = occ.get_mut() {
@@ -378,7 +378,7 @@ async fn process_sse_frame(
         "response.output_item.added" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
             let output_index =
-                parse_output_index(&payload)?.unwrap_or_else(|| acc.next_free_index());
+                parse_output_index(&payload)?.map_or_else(|| acc.next_free_index(), Ok)?;
             if let Some(item) = payload.get("item") {
                 ingest_output_item(acc, output_index, item, id_alloc, false)?;
             }
@@ -432,7 +432,7 @@ async fn process_sse_frame(
         "response.output_item.done" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
             let output_index =
-                parse_output_index(&payload)?.unwrap_or_else(|| acc.next_free_index());
+                parse_output_index(&payload)?.map_or_else(|| acc.next_free_index(), Ok)?;
             if let Some(item) = payload.get("item") {
                 ingest_output_item(acc, output_index, item, id_alloc, true)?;
                 if let Some(item_json) = reasoning_item(item).and_then(|_| frame_item(trimmed)) {

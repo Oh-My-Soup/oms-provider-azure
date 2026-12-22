@@ -887,3 +887,19 @@ async fn items_with_new_ids_in_the_complete_response_are_stored_once() {
     assert_eq!(result.assistant_content[0], text("Hello"));
     assert_eq!(result.tool_calls.len(), 1);
 }
+
+#[tokio::test]
+async fn an_item_after_the_largest_index_is_an_error() {
+    let body = [
+        frame(&json!({
+            "type": "response.output_text.delta", "output_index": u64::MAX, "delta": "a"
+        })),
+        frame(&json!({
+            "type": "response.output_item.added",
+            "item": {"type": "function_call", "call_id": "call_1", "name": "read_file"}
+        })),
+        frame(&json!({"type": "response.completed", "response": {"id": "resp_1"}})),
+    ]
+    .concat();
+    malformed(run_body(&body).await.0);
+}

@@ -80,8 +80,12 @@ pub(super) struct StreamAccumulator {
 }
 
 impl StreamAccumulator {
-    pub(super) fn next_free_index(&self) -> usize {
-        self.items.keys().next_back().map_or(0, |last| last + 1)
+    pub(super) fn next_free_index(&self) -> Result<usize, AzureError> {
+        self.items.keys().next_back().map_or(Ok(0), |last| {
+            last.checked_add(1).ok_or_else(|| {
+                AzureError::MalformedResponse(format!("no item index is left after {last}"))
+            })
+        })
     }
 
     pub(super) fn resolve_index(
@@ -229,7 +233,7 @@ pub(super) async fn ingest_response_object(
             } else if !acc.items.contains_key(&idx) {
                 idx
             } else {
-                acc.next_free_index()
+                acc.next_free_index()?
             };
 
             claimed_indices.insert(target_idx);
