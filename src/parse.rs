@@ -2,7 +2,7 @@
 //! JSON fallback parser, and RFC-0001 B4 native `(call_id, item_id)` correlation
 //! enforcement (Scenario 2).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use oms_contracts::{
     BlobRef, ConnectionEpoch, ContentBlock, ContentDigest, Continuation, ExecutionOwner,
@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID},
-    error::{AzureError, MalformedCorrelationKind},
+    error::{AzureError, MalformedCorrelationKind, scrub_error_label, scrub_error_message},
 };
 
 /// Contextual metadata needed to mint durable [`ReplayAttachment`]s and ephemeral
@@ -66,11 +66,9 @@ pub fn is_sse_response(headers: &BTreeMap<String, String>, body: &[u8]) -> bool 
             }
         }
     }
-    let trimmed = std::str::from_utf8(body).unwrap_or("").trim_start();
-    !trimmed.starts_with('{')
-        && (trimmed.starts_with("event:")
-            || trimmed.starts_with("data:")
-            || trimmed.starts_with(':'))
+    let rest = body.trim_ascii_start();
+    !rest.starts_with(b"{")
+        && (rest.starts_with(b"event:") || rest.starts_with(b"data:") || rest.starts_with(b":"))
 }
 
 #[derive(Debug, Clone)]
@@ -102,6 +100,10 @@ struct PendingFunctionCall {
 }
 
 #[derive(Debug, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent stream progress flags, not states of one machine"
+)]
 struct StreamAccumulator {
     acknowledged: bool,
     response_id: Option<String>,
@@ -112,6 +114,7 @@ struct StreamAccumulator {
     item_id_to_index: HashMap<String, usize>,
     refusal_buf: String,
     had_refusal: bool,
+    refusal_emitted: bool,
     seen_any_event: bool,
 }
 
@@ -493,6 +496,7 @@ async fn process_sse_frame(
                 .and_then(Value::as_str)
                 .map_or_else(|| std::mem::take(&mut acc.refusal_buf), ToOwned::to_owned);
             acc.had_refusal = true;
+            acc.refusal_emitted = true;
             send_event(
                 event_tx,
                 ProviderEvent::RefusalDiagnostic {
@@ -662,6 +666,9 @@ async fn ingest_response_object(
     }
 
     if let Some(output_arr) = response.get("output").and_then(Value::as_array) {
+        let preexisting_indices: HashSet<usize> = acc.items.keys().copied().collect();
+        let mut claimed_indices: HashSet<usize> = HashSet::new();
+
         for (idx, item) in output_arr.iter().enumerate() {
             if item.get("type").and_then(Value::as_str) == Some("message") {
                 if let Some(content_arr) = item.get("content").and_then(Value::as_array) {
@@ -673,8 +680,9 @@ async fn ingest_response_object(
                                 .and_then(Value::as_str)
                                 .unwrap_or("model refused request")
                                 .to_owned();
-                            if !acc.had_refusal {
-                                acc.had_refusal = true;
+                            acc.had_refusal = true;
+                            if !acc.refusal_emitted {
+                                acc.refusal_emitted = true;
                                 send_event(
                                     event_tx,
                                     ProviderEvent::RefusalDiagnostic {
@@ -692,28 +700,49 @@ async fn ingest_response_object(
             let item_id_opt = item
                 .get("id")
                 .and_then(Value::as_str)
+                .map(str::trim)
                 .filter(|text| !text.is_empty());
             let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-            let target_idx = if let Some(existing_idx) =
-                item_id_opt.and_then(|id| acc.item_id_to_index.get(id).copied())
+            let call_id_opt = item
+                .get("call_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty());
+
+            let target_idx = if let Some(existing_idx) = item_id_opt
+                .and_then(|id| acc.item_id_to_index.get(id).copied())
+                .filter(|existing_idx| !claimed_indices.contains(existing_idx))
             {
                 existing_idx
+            } else if let Some(matched_idx) = match_streamed_item_without_item_id(
+                acc,
+                idx,
+                item_type,
+                call_id_opt,
+                &preexisting_indices,
+                &claimed_indices,
+            ) {
+                matched_idx
             } else if !acc.items.contains_key(&idx) {
                 idx
             } else {
-                let same_kind = matches!(
-                    (acc.items.get(&idx), item_type),
+                let same_kind = match (acc.items.get(&idx), item_type) {
                     (Some(OutputItemState::Text { .. }), "message")
-                        | (Some(OutputItemState::FunctionCall(_)), "function_call")
-                        | (Some(OutputItemState::Reasoning { .. }), "reasoning")
-                );
-                if same_kind && item_id_opt.is_none() {
+                    | (Some(OutputItemState::FunctionCall(_)), "function_call")
+                    | (Some(OutputItemState::Reasoning { .. }), "reasoning") => true,
+                    (Some(OutputItemState::ProviderCall { tool_name, .. }), _) => {
+                        tool_name == item_type
+                    }
+                    _ => false,
+                };
+                if same_kind && item_id_opt.is_none() && !claimed_indices.contains(&idx) {
                     idx
                 } else {
                     acc.next_free_index()
                 }
             };
 
+            claimed_indices.insert(target_idx);
             let existed_before = acc.items.contains_key(&target_idx);
             ingest_output_item(acc, target_idx, item, id_alloc, true)?;
 
@@ -769,16 +798,31 @@ fn ingest_output_item(
 
             if let Some(OutputItemState::FunctionCall(existing)) = acc.items.get_mut(&output_index)
             {
-                if existing
+                let existing_call_id = existing
                     .raw_call_id
                     .as_deref()
-                    .unwrap_or("")
-                    .trim()
-                    .is_empty()
-                {
-                    if let Some(cid) = raw_call_id {
-                        existing.raw_call_id = Some(cid);
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty());
+                let incoming_call_id = raw_call_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty());
+                match (existing_call_id, incoming_call_id) {
+                    (Some(ex), Some(inc)) if ex != inc => {
+                        return Err(malformed_correlation(
+                            MalformedCorrelationKind::ConflictingCallId,
+                            vec![existing.logical_call_id],
+                            Some(inc),
+                            &format!(
+                                "output_index {output_index} ({}) supplied conflicting native call_id `{inc}` (previously `{ex}`); batch rejected before execution",
+                                existing.logical_call_id
+                            ),
+                        ));
                     }
+                    (None, Some(inc)) => {
+                        existing.raw_call_id = Some(inc.to_owned());
+                    }
+                    _ => {}
                 }
                 if existing
                     .raw_item_id
@@ -903,14 +947,37 @@ fn ingest_output_item(
         | "code_interpreter_call"
         | "computer_call"
         | "image_generation_call" => {
-            if let std::collections::btree_map::Entry::Vacant(vac) = acc.items.entry(output_index) {
-                let logical_call_id = id_alloc.allocate()?;
-                vac.insert(OutputItemState::ProviderCall {
-                    logical_call_id,
-                    provider_item_id: raw_item_id,
-                    tool_name: item_type.to_owned(),
-                    arguments_json: item.clone(),
-                });
+            match acc.items.entry(output_index) {
+                std::collections::btree_map::Entry::Occupied(mut occ) => {
+                    // The same item again, now with its id or its final fields.
+                    if let OutputItemState::ProviderCall {
+                        provider_item_id,
+                        tool_name,
+                        arguments_json,
+                        ..
+                    } = occ.get_mut()
+                    {
+                        if tool_name == item_type {
+                            if provider_item_id
+                                .as_deref()
+                                .map(str::trim)
+                                .is_none_or(str::is_empty)
+                            {
+                                *provider_item_id = raw_item_id;
+                            }
+                            *arguments_json = item.clone();
+                        }
+                    }
+                }
+                std::collections::btree_map::Entry::Vacant(vac) => {
+                    let logical_call_id = id_alloc.allocate()?;
+                    vac.insert(OutputItemState::ProviderCall {
+                        logical_call_id,
+                        provider_item_id: raw_item_id,
+                        tool_name: item_type.to_owned(),
+                        arguments_json: item.clone(),
+                    });
+                }
             }
         }
 
@@ -920,11 +987,87 @@ fn ingest_output_item(
     Ok(())
 }
 
+/// Build a correlation error. The ids and tool names in it come from the response body,
+/// so they are scrubbed and size limited like any other upstream text.
+fn malformed_correlation(
+    kind: MalformedCorrelationKind,
+    logical_call_ids: Vec<LogicalCallId>,
+    native_call_id: Option<&str>,
+    detail: &str,
+) -> AzureError {
+    AzureError::MalformedNativeCorrelation {
+        kind,
+        logical_call_ids,
+        native_call_id: native_call_id.map(scrub_error_label),
+        detail: scrub_error_message(detail),
+    }
+}
+
 async fn finalize_turn(
-    acc: StreamAccumulator,
+    mut acc: StreamAccumulator,
     ctx: &ParseContext,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, AzureError> {
+    let usage = acc.usage.unwrap_or_default();
+    let has_usage = acc.usage.is_some();
+
+    // A refused or filtered turn never proposes tool calls and returns no content,
+    // replay attachments or continuation.
+    let is_content_filter = acc.incomplete_reason.as_deref() == Some("content_filter")
+        || acc.status.as_deref() == Some("content_filter");
+
+    if is_content_filter || acc.had_refusal {
+        if !acc.refusal_emitted {
+            acc.refusal_emitted = true;
+            let buffered = std::mem::take(&mut acc.refusal_buf);
+            let (provider_code, message) = if is_content_filter {
+                let msg = if buffered.trim().is_empty() {
+                    "Azure OpenAI Responses turn isolated due to content_filter".to_owned()
+                } else {
+                    buffered
+                };
+                (Some("content_filter".to_owned()), msg)
+            } else {
+                let msg = if buffered.trim().is_empty() {
+                    "Azure OpenAI Responses turn ended with refusal".to_owned()
+                } else {
+                    buffered
+                };
+                (Some("refusal".to_owned()), msg)
+            };
+            send_event(
+                event_tx,
+                ProviderEvent::RefusalDiagnostic {
+                    message,
+                    provider_code,
+                },
+            )
+            .await?;
+        }
+
+        if has_usage {
+            send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+        }
+
+        let finish_reason = if is_content_filter {
+            ProviderFinishReason::ContentFilter
+        } else {
+            ProviderFinishReason::Refusal
+        };
+
+        let result = ProviderTurnResult {
+            response_id: acc.response_id,
+            assistant_content: Vec::new(),
+            tool_calls: Vec::new(),
+            finish_reason,
+            usage,
+            replay_attachments: Vec::new(),
+            continuation: None,
+        };
+        send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
+        return Ok(result);
+    }
+
     // RFC-0001 B4 / Scenario 2: Validate native `call_id` correlation across the ENTIRE
     // host-owned batch BEFORE emitting ANY `ToolCallProposed` or `Completed` event.
     validate_host_call_batch(&acc.items)?;
@@ -951,22 +1094,24 @@ async fn finalize_turn(
                     .as_deref()
                     .map(str::trim)
                     .filter(|text| !text.is_empty())
-                    .ok_or_else(|| AzureError::MalformedNativeCorrelation {
-                        kind: MalformedCorrelationKind::MissingOrEmptyCallId,
-                        logical_call_ids: vec![fc.logical_call_id],
-                        native_call_id: None,
-                        detail: format!(
-                            "host function call `{}` ({}) missing native call_id",
-                            fc.tool_name, fc.logical_call_id
-                        ),
+                    .ok_or_else(|| {
+                        malformed_correlation(
+                            MalformedCorrelationKind::MissingOrEmptyCallId,
+                            vec![fc.logical_call_id],
+                            None,
+                            &format!(
+                                "host function call `{}` ({}) missing native call_id",
+                                fc.tool_name, fc.logical_call_id
+                            ),
+                        )
                     })?;
                 let provider_call_id = ProviderCallId::new(native_call_id_str).map_err(|err| {
-                    AzureError::MalformedNativeCorrelation {
-                        kind: MalformedCorrelationKind::MissingOrEmptyCallId,
-                        logical_call_ids: vec![fc.logical_call_id],
-                        native_call_id: Some(native_call_id_str.to_owned()),
-                        detail: format!("invalid native call_id: {err}"),
-                    }
+                    malformed_correlation(
+                        MalformedCorrelationKind::MissingOrEmptyCallId,
+                        vec![fc.logical_call_id],
+                        Some(native_call_id_str),
+                        &format!("invalid native call_id: {err}"),
+                    )
                 })?;
 
                 let provider_item_id = match fc
@@ -990,7 +1135,8 @@ async fn finalize_turn(
                     serde_json::from_str(raw_args).map_err(|err| {
                         AzureError::MalformedResponse(format!(
                             "invalid JSON arguments for tool `{}` ({}): {err}",
-                            fc.tool_name, fc.logical_call_id
+                            scrub_error_label(&fc.tool_name),
+                            fc.logical_call_id
                         ))
                     })?
                 };
@@ -1046,8 +1192,7 @@ async fn finalize_turn(
         send_event(event_tx, ProviderEvent::ToolCallProposed(spec.clone())).await?;
     }
 
-    let usage = acc.usage.unwrap_or_default();
-    if acc.usage.is_some() {
+    if has_usage {
         send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
     }
 
@@ -1080,7 +1225,6 @@ async fn finalize_turn(
         acc.status.as_deref(),
         acc.incomplete_reason.as_deref(),
         acc.had_refusal,
-        assistant_content.is_empty(),
     );
 
     let result = ProviderTurnResult {
@@ -1113,27 +1257,27 @@ fn validate_host_call_batch(items: &BTreeMap<usize, OutputItemState>) -> Result<
             .filter(|text| !text.is_empty());
 
         let Some(native_id) = trimmed_opt else {
-            return Err(AzureError::MalformedNativeCorrelation {
-                kind: MalformedCorrelationKind::MissingOrEmptyCallId,
-                logical_call_ids: vec![fc.logical_call_id],
-                native_call_id: None,
-                detail: format!(
+            return Err(malformed_correlation(
+                MalformedCorrelationKind::MissingOrEmptyCallId,
+                vec![fc.logical_call_id],
+                None,
+                &format!(
                     "host-owned function_call `{}` assigned {} has missing or empty native call_id; batch rejected before execution",
                     fc.tool_name, fc.logical_call_id
                 ),
-            });
+            ));
         };
 
         if let Err(err) = ProviderCallId::new(native_id) {
-            return Err(AzureError::MalformedNativeCorrelation {
-                kind: MalformedCorrelationKind::MissingOrEmptyCallId,
-                logical_call_ids: vec![fc.logical_call_id],
-                native_call_id: Some(native_id.to_owned()),
-                detail: format!(
+            return Err(malformed_correlation(
+                MalformedCorrelationKind::MissingOrEmptyCallId,
+                vec![fc.logical_call_id],
+                Some(native_id),
+                &format!(
                     "host-owned function_call `{}` assigned {} has invalid native call_id: {err}",
                     fc.tool_name, fc.logical_call_id
                 ),
-            });
+            ));
         }
 
         let entry = logical_ids_by_native
@@ -1148,16 +1292,16 @@ fn validate_host_call_batch(items: &BTreeMap<usize, OutputItemState>) -> Result<
     for native_id in call_ids_order {
         if let Some(logical_ids) = logical_ids_by_native.get(&native_id) {
             if logical_ids.len() > 1 {
-                return Err(AzureError::MalformedNativeCorrelation {
-                    kind: MalformedCorrelationKind::DuplicateCallId,
-                    logical_call_ids: logical_ids.clone(),
-                    native_call_id: Some(native_id.clone()),
-                    detail: format!(
+                return Err(malformed_correlation(
+                    MalformedCorrelationKind::DuplicateCallId,
+                    logical_ids.clone(),
+                    Some(&native_id),
+                    &format!(
                         "duplicate native call_id `{native_id}` across {} host-owned function calls ({:?}); batch rejected before execution",
                         logical_ids.len(),
                         logical_ids
                     ),
-                });
+                ));
             }
         }
     }
@@ -1242,31 +1386,84 @@ pub fn build_replay_attachments(
     Ok(attachments)
 }
 
+fn match_streamed_item_without_item_id(
+    acc: &StreamAccumulator,
+    idx: usize,
+    item_type: &str,
+    call_id_opt: Option<&str>,
+    preexisting_indices: &HashSet<usize>,
+    claimed_indices: &HashSet<usize>,
+) -> Option<usize> {
+    // Match `function_call` items streamed without an `item.id` by `(kind, call_id)`
+    // against unclaimed preexisting streamed items so `response.completed` supplying
+    // `id: Some("fc_...")` merges cleanly instead of duplicating into a false `DuplicateCallId`.
+    if item_type == "function_call" {
+        if let Some(call_id) = call_id_opt {
+            let matches_fc = |candidate_idx: usize| -> bool {
+                preexisting_indices.contains(&candidate_idx)
+                    && !claimed_indices.contains(&candidate_idx)
+                    && matches!(
+                        acc.items.get(&candidate_idx),
+                        Some(OutputItemState::FunctionCall(fc))
+                            if fc.raw_item_id.as_deref().map(str::trim).is_none_or(str::is_empty)
+                                && fc.raw_call_id.as_deref().map(str::trim) == Some(call_id)
+                    )
+            };
+            if matches_fc(idx) {
+                return Some(idx);
+            }
+            for &candidate_idx in acc.items.keys() {
+                if matches_fc(candidate_idx) {
+                    return Some(candidate_idx);
+                }
+            }
+        }
+        return None;
+    }
+
+    // For streamed `message` / `reasoning` / hosted-tool items created without an `item_id`, merge
+    // at `idx` when `idx` is an unclaimed preexisting item of the same kind that had
+    // no `item_id` recorded during streaming.
+    if preexisting_indices.contains(&idx)
+        && !claimed_indices.contains(&idx)
+        && !acc.item_id_to_index.values().any(|&value| value == idx)
+    {
+        let same_kind = match (acc.items.get(&idx), item_type) {
+            (Some(OutputItemState::Text { .. }), "message")
+            | (Some(OutputItemState::Reasoning { .. }), "reasoning") => true,
+            (Some(OutputItemState::ProviderCall { tool_name, .. }), _) => tool_name == item_type,
+            _ => false,
+        };
+        if same_kind {
+            return Some(idx);
+        }
+    }
+
+    None
+}
+
 fn determine_finish_reason(
     has_host_tool_calls: bool,
     status: Option<&str>,
     incomplete_reason: Option<&str>,
     had_refusal: bool,
-    assistant_content_empty: bool,
 ) -> ProviderFinishReason {
+    if incomplete_reason == Some("content_filter") || status == Some("content_filter") {
+        return ProviderFinishReason::ContentFilter;
+    }
+    if had_refusal {
+        return ProviderFinishReason::Refusal;
+    }
     if has_host_tool_calls {
         return ProviderFinishReason::ToolCalls;
     }
     if let Some(st) = status {
         match st {
-            "incomplete" => {
-                return match incomplete_reason {
-                    Some("content_filter") => ProviderFinishReason::ContentFilter,
-                    _ => ProviderFinishReason::Length,
-                };
-            }
+            "incomplete" => return ProviderFinishReason::Length,
             "cancelled" => return ProviderFinishReason::Cancelled,
             "failed" => return ProviderFinishReason::Error,
             _ => {}
         }
-    }
-    if had_refusal && assistant_content_empty {
-        return ProviderFinishReason::Refusal;
     }
     ProviderFinishReason::Stop
 }
@@ -1303,13 +1500,12 @@ fn extract_error_fields(err_val: Option<&Value>, default_msg: &str) -> (Option<S
     let code = val
         .get("code")
         .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
+        .map(scrub_error_label);
     let message = val
         .get("message")
         .and_then(Value::as_str)
         .filter(|text| !text.trim().is_empty())
-        .unwrap_or(default_msg)
-        .to_owned();
+        .map_or_else(|| default_msg.to_owned(), scrub_error_message);
     (code, message)
 }
 

@@ -6,6 +6,8 @@ use oms_contracts::{ContractError, LogicalCallId};
 use oms_sdk::SdkError;
 use thiserror::Error;
 
+use crate::scrub;
+
 /// Classification of an RFC-0001 B4 malformed native correlation failure (Scenario 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MalformedCorrelationKind {
@@ -13,6 +15,8 @@ pub enum MalformedCorrelationKind {
     MissingOrEmptyCallId,
     /// Two or more host-owned function calls in the same batch shared a native `call_id`.
     DuplicateCallId,
+    /// Streamed events for the same output item supplied conflicting non-empty native `call_id`s.
+    ConflictingCallId,
 }
 
 impl fmt::Display for MalformedCorrelationKind {
@@ -20,6 +24,7 @@ impl fmt::Display for MalformedCorrelationKind {
         match self {
             Self::MissingOrEmptyCallId => f.write_str("missing_or_empty_call_id"),
             Self::DuplicateCallId => f.write_str("duplicate_call_id"),
+            Self::ConflictingCallId => f.write_str("conflicting_call_id"),
         }
     }
 }
@@ -28,8 +33,8 @@ impl fmt::Display for MalformedCorrelationKind {
 /// resolution, request encoding, and SSE/JSON response parsing.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum AzureError {
-    /// RFC-0001 B4 / Scenario 2: Provider batch contained duplicate or missing/empty
-    /// native `call_id`s on host-owned function calls.
+    /// RFC-0001 B4 / Scenario 2: Provider batch contained duplicate, conflicting or
+    /// missing/empty native `call_id`s on host-owned function calls.
     ///
     /// Distinct internal [`LogicalCallId`]s are assigned for diagnostics, and the
     /// malformed batch is rejected BEFORE execution without fabricating synthetic
@@ -106,4 +111,61 @@ impl From<AzureError> for SdkError {
             other => Self::Internal(other.to_string()),
         }
     }
+}
+
+/// Match a bare Azure API key at `start`. These keys have no prefix, only a fixed shape:
+/// 32 hex digits, or 84 letters and digits.
+fn match_azure_api_key(bytes: &[u8], start: usize) -> Option<usize> {
+    let rest = bytes.get(start..)?;
+    let len = rest
+        .iter()
+        .take_while(|byte| byte.is_ascii_alphanumeric())
+        .count();
+    if matches!(rest.get(len), Some(b'-' | b'_')) {
+        return None;
+    }
+    let is_key = len == 84 || (len == 32 && rest.iter().take(len).all(u8::is_ascii_hexdigit));
+    is_key.then_some(start + len)
+}
+
+/// Scrub bare Azure API keys, which the shared credential patterns cannot recognize.
+fn scrub_azure_api_keys(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0;
+
+    // `pos` only advances by whole chars or past ASCII bytes, so it is always a char boundary.
+    while let Some(ch) = input.get(pos..).and_then(|rest| rest.chars().next()) {
+        let at_word_boundary = pos
+            .checked_sub(1)
+            .and_then(|before| bytes.get(before))
+            .is_none_or(|byte| !byte.is_ascii_alphanumeric() && !matches!(byte, b'_' | b'-'));
+        if let Some(key_end) = at_word_boundary
+            .then(|| match_azure_api_key(bytes, pos))
+            .flatten()
+        {
+            out.push_str("[REDACTED]");
+            pos = key_end;
+        } else {
+            out.push(ch);
+            pos += ch.len_utf8();
+        }
+    }
+
+    out
+}
+
+/// Scrub and bound an upstream error message.
+pub(crate) fn scrub_error_message(raw: &str) -> String {
+    scrub::scrub_error_message(&scrub_azure_api_keys(raw))
+}
+
+/// Scrub and bound a short upstream value (error code, tool name or native ID) for error text.
+pub(crate) fn scrub_error_label(raw: &str) -> String {
+    scrub::scrub_error_label(&scrub_azure_api_keys(raw))
+}
+
+/// Scrub and bound an error body that carried no usable error message.
+pub(crate) fn scrub_raw_body_excerpt(body: &[u8]) -> String {
+    scrub::scrub_raw_body_excerpt(scrub_azure_api_keys(&String::from_utf8_lossy(body)).as_bytes())
 }

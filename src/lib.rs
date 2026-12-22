@@ -16,8 +16,11 @@
 //!   `/openai/v1/responses` and legacy `?api-version=` endpoints via `resolve_azure_endpoint`.
 //! - **Strict Correlation Separation & B4 Enforcement (Scenario 2)**: Separates
 //!   checked monotonic `LogicalCallId`, native `ProviderCallId`, native `ProviderItemId`,
-//!   and `ExecutionOwner`; rejects duplicate or missing/empty native `call_id`s fail-closed
-//!   before execution without fabricating synthetic IDs.
+//!   and `ExecutionOwner`; rejects duplicate, conflicting or missing/empty native `call_id`s
+//!   fail-closed before execution without fabricating synthetic IDs.
+//! - **Refused and filtered turns**: A turn with a refusal or a content filter stop returns
+//!   no text, tool calls, replay attachments or continuation.
+//! - **Error text**: Upstream error text is scrubbed of credential patterns, then size limited.
 //! - **Valid Continuation & Clean Full-History Fallback (Scenario 12)**: Uses
 //!   `previous_response_id` + delta items when continuation is valid and cleanly drops
 //!   `previous_response_id` for full canonical replay on pre-flight expiry/mismatch OR
@@ -32,6 +35,7 @@ pub mod encode;
 pub mod error;
 pub mod parse;
 pub mod provider;
+mod scrub;
 
 pub use config::{
     AZURE_OPENAI_RESPONSES_API_FAMILY, AtomicEpochProvider, AzureAuthKind,

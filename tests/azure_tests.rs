@@ -8,14 +8,16 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use async_trait::async_trait;
 use oms_contracts::{
     ApprovalSeverity, AttemptId, AuthorizationDomain, BlobRef, BranchId, CanonicalMessage,
     CapabilitySpec, ConnectionEpoch, ContentBlock, ContentDigest, ContractSlot, DeliveryState,
-    EffectLifecycleState, ExecutionOwner, InjectionReceipt, LogicalCallId, MessageRole,
-    ModuleManifest, ModuleTransport, MountMode, NetworkProtocol, PromptCacheRoutingKey,
-    PromptRegion, ProviderAccountAffinity, ProviderCallId, ProviderEvent, ProviderFinishReason,
-    ProviderItemId, ProviderRequestPlan, RedirectPolicy, ReplayMode, RunId, SchedulingClass,
-    SecretHandleId, SessionId, SpeculationClass, ToolDescriptor, ToolOutcome, ToolOutput,
+    EffectLifecycleState, ExecutionOwner, HttpBrokerRequest, HttpBrokerResponse, InjectionReceipt,
+    LogicalCallId, MessageRole, ModuleManifest, ModuleTransport, MountMode, NetworkProtocol,
+    PromptCacheRoutingKey, PromptRegion, ProviderAccountAffinity, ProviderCallId, ProviderEvent,
+    ProviderFinishReason, ProviderItemId, ProviderRequestPlan, ProviderTurnResult, RedirectPolicy,
+    ReplayAttachment, ReplayMode, RunId, SchedulingClass, SecretHandleId, SessionId,
+    SpeculationClass, TokenUsage, ToolCallSpec, ToolDescriptor, ToolOutcome, ToolOutput,
     ToolResultBlock, TrustClass, TurnId,
 };
 use oms_provider_azure::{
@@ -23,11 +25,11 @@ use oms_provider_azure::{
     AzureReasoningEffort, AzureReasoningSummary, AzureServiceTier, EncodeOptions, FallbackReason,
     FixedClock, InMemoryContributionResolver, LogicalCallIdAllocator, MalformedCorrelationKind,
     PROVIDER_ID, PROVIDER_MODULE_ID, ParseContext, RequestReplayStrategy,
-    encode_azure_responses_request, encode_azure_responses_request_with_options,
-    parse_azure_deployment_name_map, parse_responses_chunks, resolve_azure_endpoint,
-    resolve_deployment_name,
+    encode_azure_responses_request, encode_azure_responses_request_with_options, is_sse_response,
+    parse_azure_deployment_name_map, parse_responses_body, parse_responses_chunks,
+    parse_responses_stream, resolve_azure_endpoint, resolve_deployment_name,
 };
-use oms_sdk::{Provider, SdkError};
+use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
 use oms_security_runtime::{
     BrokerSecretEntry, LiveEpochFence, ProtectedSecret, ScopedHttpCredentialBroker,
     StreamingLiteralRedactor, canonical_origin,
@@ -1333,7 +1335,7 @@ async fn test_8_projection_constraints_and_six_identity_separation() {
     );
     let provider = AzureOpenAiResponsesProvider::new(cfg.clone(), broker).unwrap();
 
-    let call_spec = oms_contracts::ToolCallSpec {
+    let call_spec = ToolCallSpec {
         logical_call_id: LogicalCallId::new(1),
         provider_call_id: Some(ProviderCallId::new("call_native_99").unwrap()),
         provider_item_id: Some(ProviderItemId::new("fc_item_99").unwrap()),
@@ -1452,4 +1454,596 @@ async fn test_8_projection_constraints_and_six_identity_separation() {
             .any(|attachment| attachment.replay_mode == ReplayMode::CorrelationMetadata)
     );
     assert!(res.continuation.is_some());
+}
+
+// ============================================================================
+// Helpers for tests 9 to 13
+// ============================================================================
+
+/// Broker that returns the same canned response to every request.
+struct CannedBroker(HttpBrokerResponse);
+
+#[async_trait]
+impl HttpCredentialBroker for CannedBroker {
+    async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        Ok(self.0.clone())
+    }
+}
+
+fn canned_config() -> AzureOpenAiResponsesConfig {
+    AzureOpenAiResponsesConfig::from_resource(
+        "contoso-canned",
+        "gpt-5.4",
+        ProviderAccountAffinity::new("acct-canned").unwrap(),
+        SecretHandleId::new("az-canned-key").unwrap(),
+    )
+}
+
+async fn run_canned_turn(status: u16, body: &[u8]) -> Result<ProviderTurnResult, AzureError> {
+    let broker = Arc::new(CannedBroker(HttpBrokerResponse {
+        status,
+        headers: BTreeMap::new(),
+        body: body.to_vec(),
+        final_url: "https://contoso-canned.openai.azure.com/openai/v1/responses".to_owned(),
+        redirect_count: 0,
+    }));
+    let provider = AzureOpenAiResponsesProvider::new(canned_config(), broker).unwrap();
+    let plan = mk_plan(
+        1,
+        "gpt-5.4",
+        vec![mk_msg(
+            1,
+            None,
+            1,
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: "Ping".to_owned(),
+            }],
+        )],
+        Vec::new(),
+    );
+    let (tx, _rx) = mpsc::channel(64);
+    provider.stream_turn_typed(plan, tx).await
+}
+
+fn canned_ctx() -> ParseContext {
+    ParseContext {
+        connection_epoch: ConnectionEpoch::initial(),
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"base"),
+        compatibility_key: canned_config().compatibility_key(),
+        now_unix_ms: 1_700_700_000_000,
+        continuation_ttl_ms: Some(60_000),
+    }
+}
+
+async fn parse_sse(sse: &str) -> (Result<ProviderTurnResult, AzureError>, Vec<ProviderEvent>) {
+    let (tx, rx) = mpsc::channel(64);
+    let result = parse_responses_stream(
+        sse.as_bytes(),
+        &canned_ctx(),
+        &LogicalCallIdAllocator::default(),
+        &tx,
+    )
+    .await;
+    drop(tx);
+    (result, drain_events(rx).await)
+}
+
+async fn parse_json(body: &Value) -> (Result<ProviderTurnResult, AzureError>, Vec<ProviderEvent>) {
+    let (tx, rx) = mpsc::channel(64);
+    let result = parse_responses_body(
+        body.to_string().as_bytes(),
+        &canned_ctx(),
+        &LogicalCallIdAllocator::default(),
+        &tx,
+    )
+    .await;
+    drop(tx);
+    (result, drain_events(rx).await)
+}
+
+fn sse_frame(payload: &Value) -> String {
+    format!("data: {payload}\n\n")
+}
+
+// ============================================================================
+// TEST 9: Refusal & `content_filter` Suppress Tool Calls
+// ============================================================================
+
+#[tokio::test]
+async fn test_9_refusal_and_content_filter_suppress_tool_calls() {
+    let call = json!({
+        "id": "fc_1",
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": "read_file",
+        "arguments": "{\"path\":\"secret.txt\"}"
+    });
+    let added = sse_frame(&json!({
+        "type": "response.output_item.added", "output_index": 0, "item": call
+    }));
+    let text = sse_frame(&json!({
+        "type": "response.output_text.delta", "output_index": 1, "item_id": "msg_1",
+        "delta": "partial"
+    }));
+    let refusal_delta = sse_frame(&json!({
+        "type": "response.refusal.delta", "delta": "Refused due to safety policy."
+    }));
+    let refusal_done = sse_frame(&json!({
+        "type": "response.refusal.done", "refusal": "Refused due to safety policy."
+    }));
+    let usage = json!({ "input_tokens": 10, "output_tokens": 8 });
+    let refusal_message = json!({
+        "id": "msg_ref", "type": "message", "role": "assistant",
+        "content": [{ "type": "refusal", "refusal": "Refused due to safety policy." }]
+    });
+    let completed = sse_frame(&json!({
+        "type": "response.completed",
+        "response": {
+            "id": "resp_ref", "status": "completed", "output": [call], "usage": usage
+        }
+    }));
+    let completed_with_refusal = sse_frame(&json!({
+        "type": "response.completed",
+        "response": {
+            "id": "resp_ref", "status": "completed",
+            "output": [call, refusal_message], "usage": usage
+        }
+    }));
+    let filtered = sse_frame(&json!({
+        "type": "response.incomplete",
+        "response": {
+            "id": "resp_cf", "status": "incomplete",
+            "incomplete_details": { "reason": "content_filter" },
+            "output": [call], "usage": usage
+        }
+    }));
+    let json_refusal = json!({
+        "id": "resp_json", "status": "completed",
+        "output": [refusal_message, call], "usage": usage
+    });
+
+    let cases = [
+        (
+            "refusal events",
+            parse_sse(&format!(
+                "{added}{text}{refusal_delta}{refusal_done}{completed}"
+            ))
+            .await,
+            ProviderFinishReason::Refusal,
+            "safety policy",
+        ),
+        (
+            "refusal event and refusal content part",
+            parse_sse(&format!(
+                "{added}{refusal_delta}{refusal_done}{completed_with_refusal}"
+            ))
+            .await,
+            ProviderFinishReason::Refusal,
+            "safety policy",
+        ),
+        (
+            "refusal delta without a done event",
+            parse_sse(&format!("{added}{refusal_delta}{completed}")).await,
+            ProviderFinishReason::Refusal,
+            "safety policy",
+        ),
+        (
+            "content filter",
+            parse_sse(&format!("{added}{text}{filtered}")).await,
+            ProviderFinishReason::ContentFilter,
+            "content_filter",
+        ),
+        (
+            "JSON refusal",
+            parse_json(&json_refusal).await,
+            ProviderFinishReason::Refusal,
+            "safety policy",
+        ),
+    ];
+
+    for (name, (result, events), finish_reason, diagnostic) in cases {
+        let result = result.unwrap();
+        assert_eq!(result.finish_reason, finish_reason, "{name}");
+        assert_eq!(result.tool_calls, [] as [ToolCallSpec; 0], "{name}");
+        assert_eq!(result.assistant_content, [] as [ContentBlock; 0], "{name}");
+        assert_eq!(
+            result.replay_attachments,
+            [] as [ReplayAttachment; 0],
+            "{name}"
+        );
+        assert!(result.continuation.is_none(), "{name}");
+        assert_eq!(
+            result.usage,
+            TokenUsage {
+                input_tokens: 10,
+                output_tokens: 8,
+                cached_input_tokens: 0,
+                reasoning_tokens: 0,
+            },
+            "{name}"
+        );
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                ProviderEvent::ToolCallProposed(_)
+                    | ProviderEvent::ReplayAttachmentProduced(_)
+                    | ProviderEvent::ContinuationUpdated(_)
+            )),
+            "{name}"
+        );
+        let diagnostics: Vec<&String> = events
+            .iter()
+            .filter_map(|event| match event {
+                ProviderEvent::RefusalDiagnostic { message, .. } => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(diagnostics.len(), 1, "{name}");
+        assert!(diagnostics[0].contains(diagnostic), "{name}");
+        assert!(
+            matches!(events.last(), Some(ProviderEvent::Completed(_))),
+            "{name}"
+        );
+    }
+}
+
+// ============================================================================
+// TEST 10: Conflicting Native `call_id`s For One Output Item
+// ============================================================================
+
+#[tokio::test]
+async fn test_10_conflicting_native_call_id_rejected_fail_closed() {
+    let frame = |event_type: &str, call_id: &str| {
+        sse_frame(&json!({
+            "type": event_type,
+            "output_index": 0,
+            "item": {
+                "id": "fc_1", "type": "function_call", "call_id": call_id,
+                "name": "read_file", "arguments": "{\"path\":\"a.rs\"}"
+            }
+        }))
+    };
+    let completed = sse_frame(&json!({
+        "type": "response.completed", "response": { "id": "resp_1", "status": "completed" }
+    }));
+
+    let added = frame("response.output_item.added", "call_a");
+    let conflicting = frame("response.output_item.done", "call_b");
+    let (result, events) = parse_sse(&format!("{added}{conflicting}{completed}")).await;
+    match result.unwrap_err() {
+        AzureError::MalformedNativeCorrelation {
+            kind,
+            logical_call_ids,
+            native_call_id,
+            detail,
+        } => {
+            assert_eq!(kind, MalformedCorrelationKind::ConflictingCallId);
+            assert_eq!(kind.to_string(), "conflicting_call_id");
+            assert_eq!(logical_call_ids, vec![LogicalCallId::new(1)]);
+            assert_eq!(native_call_id.as_deref(), Some("call_b"));
+            assert!(detail.contains("call_a"));
+        }
+        other => panic!("expected MalformedNativeCorrelation, got {other:?}"),
+    }
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+    )));
+
+    // An empty id followed by a real one is not a conflict.
+    let empty = frame("response.output_item.added", "");
+    let (result, _) = parse_sse(&format!("{empty}{conflicting}{completed}")).await;
+    assert_eq!(
+        result.unwrap().tool_calls[0].provider_call_id,
+        Some(ProviderCallId::new("call_b").unwrap())
+    );
+}
+
+// ============================================================================
+// TEST 11: Upstream Error Text Is Scrubbed And Size Limited
+// ============================================================================
+
+#[tokio::test]
+async fn test_11_upstream_error_text_scrubbed_and_size_limited() {
+    // A JSON 401 keeps its code and the text around the key.
+    let json_401 = json!({
+        "error": {
+            "code": "invalid_api_key",
+            "message": "Incorrect API key provided: sk-proj-supersecret987654321. Check your key."
+        }
+    });
+    match run_canned_turn(401, json_401.to_string().as_bytes())
+        .await
+        .unwrap_err()
+    {
+        AzureError::HttpStatus {
+            status,
+            provider_code,
+            body_excerpt,
+        } => {
+            assert_eq!(status, 401);
+            assert_eq!(provider_code.as_deref(), Some("invalid_api_key"));
+            assert_eq!(
+                body_excerpt,
+                "Incorrect API key provided: [REDACTED]. Check your key."
+            );
+        }
+        other => panic!("expected HttpStatus, got {other:?}"),
+    }
+
+    // A raw 403 body with several credential forms.
+    let raw_403 = b"Rejected Authorization: Bearer opaque.payload.sig999, api-key: raw_header_secret_11, api_key=my_query_secret_22&mode=fast, task-123";
+    match run_canned_turn(403, raw_403).await.unwrap_err() {
+        AzureError::HttpStatus { body_excerpt, .. } => assert_eq!(
+            body_excerpt,
+            "Rejected Authorization: Bearer [REDACTED], api-key: [REDACTED], api_key=[REDACTED]&mode=fast, task-123"
+        ),
+        other => panic!("expected HttpStatus, got {other:?}"),
+    }
+
+    // Every path, with every key form, also when the key crosses the size limit.
+    let secrets = [
+        "sk-proj-supersecret987654321".to_owned(),
+        "0123456789abcdef0123456789abcdef".to_owned(),
+        "Ab3".repeat(28),
+        "eyJhbGciOiJSUzI1NiJ9.eyJhdWQiOiJ4In0.c2lnbmF0dXJl".to_owned(),
+    ];
+    // A key with no known shape is only removed when it would be cut in half.
+    let opaque = format!("{}opaquecrossingthelimitsecretvalue tail", "a ".repeat(250));
+    let opaque_body = json!({ "error": { "message": opaque } }).to_string();
+    for body in [opaque_body.as_str(), opaque.as_str()] {
+        match run_canned_turn(401, body.as_bytes()).await.unwrap_err() {
+            AzureError::HttpStatus { body_excerpt, .. } => {
+                assert_eq!(body_excerpt, format!("{}...", "a ".repeat(250)));
+            }
+            other => panic!("expected HttpStatus, got {other:?}"),
+        }
+    }
+
+    for secret in &secrets {
+        for padding in [0, 250, 1000] {
+            let error = json!({
+                "code": format!("bad {secret}"),
+                "message": format!("{}{secret} rejected", "a ".repeat(padding))
+            });
+            let http_json = json!({ "error": error }).to_string();
+            let http_raw = format!("{}{secret} rejected", "a ".repeat(padding));
+            let failures = [
+                run_canned_turn(401, http_json.as_bytes()).await,
+                run_canned_turn(502, http_raw.as_bytes()).await,
+                parse_json(&json!({ "error": error })).await.0,
+                parse_json(&json!({ "status": "failed", "error": error, "output": [] }))
+                    .await
+                    .0,
+                parse_sse(&sse_frame(&json!({
+                    "type": "response.failed", "response": { "error": error }
+                })))
+                .await
+                .0,
+                parse_sse(&sse_frame(&json!({ "type": "error", "error": error })))
+                    .await
+                    .0,
+            ];
+            // No key form may leave even its first bytes behind.
+            let (secret_start, _) = secret.split_at(8);
+            for failure in failures {
+                let (code, text) = match failure.unwrap_err() {
+                    AzureError::HttpStatus {
+                        provider_code,
+                        body_excerpt,
+                        ..
+                    } => (provider_code, body_excerpt),
+                    AzureError::ProviderResponseFailed { code, message } => (code, message),
+                    other => panic!("expected an upstream error, got {other:?}"),
+                };
+                assert!(!text.contains(secret_start), "{text}");
+                assert!(text.len() <= 515, "{}", text.len());
+                if let Some(code) = code {
+                    assert_eq!(code, "bad [REDACTED]");
+                }
+            }
+        }
+    }
+
+    // Ids and tool names inside correlation and argument errors come from the body too.
+    let call = |call_id: &str, name: &str, arguments: &str| {
+        json!({
+            "type": "function_call", "call_id": call_id, "name": name, "arguments": arguments
+        })
+    };
+    let secret = "sk-proj-supersecret987654321";
+    let long_name = "n".repeat(4000);
+    for output in [
+        json!([
+            call(secret, "read_file", "{}"),
+            call(secret, "read_file", "{}")
+        ]),
+        json!([call("", secret, "{}")]),
+        json!([call("", &long_name, "{}")]),
+        json!([call("call_1", secret, "{")]),
+        json!([call("call_1", &long_name, "{")]),
+        json!([call(&"c".repeat(4000), secret, "{}")]),
+    ] {
+        let (result, _) = parse_json(&json!({ "status": "completed", "output": output })).await;
+        let error = result.unwrap_err();
+        let shown = format!("{error} {error:?}");
+        assert!(!shown.contains("supersecret"), "{shown}");
+        assert!(shown.len() < 2000, "{}", shown.len());
+    }
+}
+
+// ============================================================================
+// TEST 12: Items Streamed Without `item.id` Merge With The Completed Item
+// ============================================================================
+
+#[tokio::test]
+async fn test_12_item_streamed_without_id_merges_with_completed_id() {
+    let call = |item_id: Option<&str>, call_id: &str, arguments: &str| {
+        let mut item = json!({
+            "type": "function_call", "call_id": call_id, "name": "read_file",
+            "arguments": arguments
+        });
+        if let Some(item_id) = item_id {
+            item["id"] = json!(item_id);
+        }
+        item
+    };
+    let added = |output_index: u64, item: &Value| {
+        sse_frame(&json!({
+            "type": "response.output_item.added", "output_index": output_index, "item": item
+        }))
+    };
+    let completed = |output: &Value| {
+        sse_frame(&json!({
+            "type": "response.completed",
+            "response": { "id": "resp_1", "status": "completed", "output": output }
+        }))
+    };
+    let args_a = "{\"path\":\"a.rs\"}";
+    let args_b = "{\"path\":\"b.rs\"}";
+
+    // 12A: one call, streamed without an id and completed with one.
+    let sse = format!(
+        "{}{}",
+        added(0, &call(None, "call_1", "")),
+        completed(&json!([call(Some("fc_1"), "call_1", args_a)]))
+    );
+    let result = parse_sse(&sse).await.0.unwrap();
+    assert_eq!(result.finish_reason, ProviderFinishReason::ToolCalls);
+    assert_eq!(result.tool_calls.len(), 1);
+    assert_eq!(result.tool_calls[0].logical_call_id, LogicalCallId::new(1));
+    assert_eq!(
+        result.tool_calls[0].provider_item_id,
+        Some(ProviderItemId::new("fc_1").unwrap())
+    );
+    assert_eq!(
+        result.tool_calls[0].arguments_json,
+        json!({ "path": "a.rs" })
+    );
+
+    // 12B: a real duplicate in the stream is still rejected.
+    let sse = format!(
+        "{}{}{}",
+        added(0, &call(None, "call_dup", args_a)),
+        added(1, &call(None, "call_dup", args_b)),
+        completed(&json!([
+            call(Some("fc_1"), "call_dup", args_a),
+            call(Some("fc_2"), "call_dup", args_b)
+        ]))
+    );
+    let streamed_duplicate = parse_sse(&sse).await.0;
+
+    // 12C: a real duplicate in a JSON body is still rejected.
+    let body = json!({
+        "id": "resp_1", "status": "completed",
+        "output": [call(None, "call_dup", args_a), call(None, "call_dup", args_b)]
+    });
+    let body_duplicate = parse_json(&body).await.0;
+
+    for result in [streamed_duplicate, body_duplicate] {
+        assert!(matches!(
+            result,
+            Err(AzureError::MalformedNativeCorrelation {
+                kind: MalformedCorrelationKind::DuplicateCallId,
+                ..
+            })
+        ));
+    }
+
+    // 12D: text and reasoning are not stored twice.
+    let sse = format!(
+        "{}{}{}",
+        sse_frame(&json!({
+            "type": "response.reasoning_summary_text.delta", "output_index": 0, "delta": "Think"
+        })),
+        sse_frame(&json!({
+            "type": "response.output_text.delta", "output_index": 1, "delta": "Hello"
+        })),
+        completed(&json!([
+            { "id": "rs_1", "type": "reasoning", "summary": [{ "text": "Think" }] },
+            {
+                "id": "msg_1", "type": "message",
+                "content": [{ "type": "output_text", "text": "Hello" }]
+            }
+        ]))
+    );
+    assert_eq!(
+        parse_sse(&sse).await.0.unwrap().assistant_content,
+        vec![
+            ContentBlock::Reasoning {
+                text: "Think".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "Hello".to_owned(),
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn test_12b_hosted_tool_streamed_without_id_is_stored_once() {
+    let added = sse_frame(&json!({
+        "type": "response.output_item.added", "output_index": 0,
+        "item": { "type": "web_search_call", "status": "in_progress" }
+    }));
+    let completed = |item: &Value| {
+        sse_frame(&json!({
+            "type": "response.completed",
+            "response": { "id": "resp_1", "status": "completed", "output": [item] }
+        }))
+    };
+    for item_id in [Some("ws_1"), None] {
+        let mut item = json!({ "type": "web_search_call", "status": "completed" });
+        if let Some(item_id) = item_id {
+            item["id"] = json!(item_id);
+        }
+        let sse = format!("{added}{}", completed(&item));
+        let calls = parse_sse(&sse).await.0.unwrap().tool_calls;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].execution_owner, ExecutionOwner::Provider);
+        assert_eq!(
+            calls[0]
+                .provider_item_id
+                .as_ref()
+                .map(ProviderItemId::as_str),
+            item_id
+        );
+        assert_eq!(calls[0].arguments_json, item);
+    }
+
+    // A different hosted tool at the same position is a separate call.
+    let other = json!({ "type": "file_search_call", "id": "fs_1" });
+    let sse = format!("{added}{}", completed(&other));
+    assert_eq!(parse_sse(&sse).await.0.unwrap().tool_calls.len(), 2);
+}
+
+// ============================================================================
+// TEST 13: SSE Detection With Invalid UTF-8
+// ============================================================================
+
+#[tokio::test]
+async fn test_13_sse_body_with_invalid_utf8_detected_without_content_type() {
+    let no_headers = BTreeMap::new();
+    assert!(is_sse_response(&no_headers, b"data: {}\n\n\xff"));
+    assert!(is_sse_response(&no_headers, b"\r\n event: ping\n\n\xff"));
+    assert!(is_sse_response(&no_headers, b": keepalive\n\n\xff"));
+    assert!(!is_sse_response(&no_headers, b" {\"id\":\"resp_1\"}\xff"));
+
+    // Bytes after `[DONE]` are never read, so the turn succeeds.
+    let mut body = sse_frame(&json!({
+        "type": "response.output_text.delta", "output_index": 0, "delta": "Hello"
+    }))
+    .into_bytes();
+    body.extend_from_slice(b"data: [DONE]\n\n\xff");
+    let result = run_canned_turn(200, &body).await.unwrap();
+    assert_eq!(
+        result.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Hello".to_owned(),
+        }]
+    );
 }
