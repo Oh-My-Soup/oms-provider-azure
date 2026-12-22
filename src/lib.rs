@@ -34,24 +34,25 @@ pub mod parse;
 pub mod provider;
 
 pub use config::{
+    AZURE_OPENAI_RESPONSES_API_FAMILY, AtomicEpochProvider, AzureAuthKind,
+    AzureOpenAiResponsesConfig, AzureReasoningEffort, AzureReasoningSummary, AzureServiceTier,
+    Clock, DEFAULT_COMPAT_CLASS, DEFAULT_CONTINUATION_TTL_MS, DEFAULT_ENCODING_REV,
+    DEFAULT_TIMEOUT_MS, EpochProvider, EpochSnapshot, FixedClock, LogicalCallIdAllocator,
+    PROVIDER_ID, PROVIDER_MODULE_ID, PROVIDER_VERSION, StaticEpochProvider, SystemClock,
     parse_azure_deployment_name_map, resolve_azure_endpoint, resolve_deployment_name,
-    AtomicEpochProvider, AzureAuthKind, AzureOpenAiResponsesConfig, AzureReasoningEffort,
-    AzureReasoningSummary, AzureServiceTier, Clock, EpochProvider, EpochSnapshot, FixedClock,
-    LogicalCallIdAllocator, StaticEpochProvider, SystemClock, AZURE_OPENAI_RESPONSES_API_FAMILY,
-    DEFAULT_COMPAT_CLASS, DEFAULT_CONTINUATION_TTL_MS, DEFAULT_ENCODING_REV, DEFAULT_TIMEOUT_MS,
-    PROVIDER_ID, PROVIDER_MODULE_ID, PROVIDER_VERSION,
 };
 pub use encode::{
-    compute_projection_digest, effective_model, encode_azure_responses_request,
-    encode_azure_responses_request_with_options, encode_tool_descriptor, encode_tool_outcome,
     ContributionResolver, EncodeOptions, EncodedResponsesRequest, FallbackReason,
-    InMemoryContributionResolver, RequestReplayStrategy,
+    InMemoryContributionResolver, RequestReplayStrategy, compute_projection_digest,
+    effective_model, encode_azure_responses_request, encode_azure_responses_request_with_options,
+    encode_tool_descriptor, encode_tool_outcome,
 };
 pub use error::{AzureError, MalformedCorrelationKind};
 pub use oms_contracts::ProviderEvent as ProviderStreamEvent;
 pub use oms_sdk::Provider as ModelProvider;
 pub use parse::{
+    AzureCallCorrelation, AzureReplayPayload, AzureSseParser, ParseContext,
     build_replay_attachments, is_sse_response, parse_responses_body, parse_responses_chunks,
-    parse_responses_stream, AzureCallCorrelation, AzureReplayPayload, AzureSseParser, ParseContext,
+    parse_responses_stream,
 };
-pub use provider::{is_continuation_expired_http_error, AzureOpenAiResponsesProvider};
+pub use provider::{AzureOpenAiResponsesProvider, is_continuation_expired_http_error};

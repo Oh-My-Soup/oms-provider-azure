@@ -1,0 +1,6 @@
+allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = true
+allow-print-in-tests = true
+allow-renamed-params-for = ["..", "core::fmt::Debug", "core::fmt::Display"]
+allow-unwrap-in-tests = true

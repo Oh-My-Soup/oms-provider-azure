@@ -13,18 +13,23 @@
 //! - Host-owned `function_call_output` items are emitted strictly in canonical call order
 //!   correlated by native [`oms_contracts::ProviderCallId`].
 
-use crate::config::{
-    resolve_azure_endpoint, resolve_deployment_name, AzureOpenAiResponsesConfig, PROVIDER_MODULE_ID,
-};
-use crate::error::{AzureError, MalformedCorrelationKind};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
 use oms_contracts::{
     BlobRef, CanonicalMessage, ConnectionEpoch, ContentBlock, ContentDigest, ExecutionOwner,
     InjectionReceipt, LogicalCallId, MessageRole, PromptRegion, ProviderCallId,
     ProviderRequestPlan, ReplayCompatibilityKey, ToolCallSpec, ToolDescriptor, ToolOutcome,
     ToolResultBlock,
 };
-use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use serde_json::{Map, Value, json};
+
+use crate::{
+    config::{
+        AzureOpenAiResponsesConfig, PROVIDER_MODULE_ID, resolve_azure_endpoint,
+        resolve_deployment_name,
+    },
+    error::{AzureError, MalformedCorrelationKind},
+};
 
 /// Optional resolver for frozen [`InjectionReceipt`] payload bytes not already inlined
 /// inside [`ProviderRequestPlan::messages`].
@@ -216,11 +221,16 @@ pub fn compute_projection_digest(
         })
         .collect();
     prefix_receipts.sort_by(|a, b| {
-        (a.placement, a.ordering_key.as_str(), a.injection_id.as_str()).cmp(&(
-            b.placement,
-            b.ordering_key.as_str(),
-            b.injection_id.as_str(),
-        ))
+        (
+            a.placement,
+            a.ordering_key.as_str(),
+            a.injection_id.as_str(),
+        )
+            .cmp(&(
+                b.placement,
+                b.ordering_key.as_str(),
+                b.injection_id.as_str(),
+            ))
     });
     let receipts_fingerprint: Vec<Value> = prefix_receipts
         .into_iter()
@@ -306,7 +316,11 @@ pub fn encode_azure_responses_request_with_options(
     };
 
     let (strategy, previous_response_id, delta_start) = match continuation_decision {
-        Ok((prev_id, start_idx)) => (RequestReplayStrategy::Continuation, Some(prev_id), start_idx),
+        Ok((prev_id, start_idx)) => (
+            RequestReplayStrategy::Continuation,
+            Some(prev_id),
+            start_idx,
+        ),
         Err(reason) => (
             RequestReplayStrategy::CanonicalFullHistoryFallback { reason },
             None,
@@ -330,8 +344,10 @@ pub fn encode_azure_responses_request_with_options(
         matches!(strategy, RequestReplayStrategy::Continuation),
     );
 
-    let instructions =
-        build_instructions(config.instructions_override.as_deref(), &system_contributions);
+    let instructions = build_instructions(
+        config.instructions_override.as_deref(),
+        &system_contributions,
+    );
 
     // Seed canonical tool-call ordering from the assistant message immediately preceding `delta_start`.
     let initial_expected_calls = if delta_start > 0 {
@@ -466,7 +482,8 @@ fn evaluate_continuation(
     }
 
     for att in &plan.replay_attachments {
-        if att.owner.as_str() == PROVIDER_MODULE_ID && att.covered_entries == cont.acknowledged_input
+        if att.owner.as_str() == PROVIDER_MODULE_ID
+            && att.covered_entries == cont.acknowledged_input
         {
             if &att.compatibility_key != compat_key {
                 return Err(FallbackReason::IncompatibleReplayAttachment);
@@ -517,11 +534,16 @@ fn collect_extra_contributions(
 
     let mut ordered: Vec<&InjectionReceipt> = plan.rendered_contributions.iter().collect();
     ordered.sort_by(|a, b| {
-        (a.placement, a.ordering_key.as_str(), a.injection_id.as_str()).cmp(&(
-            b.placement,
-            b.ordering_key.as_str(),
-            b.injection_id.as_str(),
-        ))
+        (
+            a.placement,
+            a.ordering_key.as_str(),
+            a.injection_id.as_str(),
+        )
+            .cmp(&(
+                b.placement,
+                b.ordering_key.as_str(),
+                b.injection_id.as_str(),
+            ))
     });
 
     let mut seen_keys: HashSet<(&str, &str)> = HashSet::new();

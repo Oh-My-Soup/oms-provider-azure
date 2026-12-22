@@ -2,16 +2,20 @@
 //! brokered auth modes, epoch fencing, clock abstraction, and checked `LogicalCallId`
 //! allocation (RFC-0001 v5 §2.2, §4.3, §4.4 Slot 1, R19, B5).
 
-use crate::error::AzureError;
+use std::{
+    collections::BTreeMap,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
 use oms_contracts::{
     CapabilityEpoch, LeaseEpoch, LogicalCallId, PolicyEpoch, ProviderAccountAffinity,
     RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
+
+use crate::error::AzureError;
 
 /// Canonical OMS module identifier advertised in `oms-module.toml`.
 pub const PROVIDER_MODULE_ID: &str = "oms/provider-azure";
@@ -549,7 +553,8 @@ pub fn resolve_azure_endpoint(config: &AzureOpenAiResponsesConfig) -> Result<Url
             .map(|(_, v)| v.into_owned())
             .collect();
         if existing_versions.is_empty() {
-            url.query_pairs_mut().append_pair("api-version", api_version);
+            url.query_pairs_mut()
+                .append_pair("api-version", api_version);
         } else if existing_versions.iter().any(|v| v != api_version) {
             return Err(AzureError::InvalidConfig(format!(
                 "conflicting api-version in azure_base_url ({existing_versions:?}) and azure_api_version (`{api_version}`)"
@@ -610,10 +615,7 @@ fn validate_raw_url_path_no_traversal(raw: &str) -> Result<(), AzureError> {
             .find('/')
             .map(|idx| &after_scheme[idx..])
             .unwrap_or("");
-        let raw_path = path_and_more
-            .split(['?', '#'])
-            .next()
-            .unwrap_or("");
+        let raw_path = path_and_more.split(['?', '#']).next().unwrap_or("");
         let lower = raw_path.to_ascii_lowercase();
         if raw_path.split('/').any(|seg| seg == "..")
             || raw_path.contains('\\')

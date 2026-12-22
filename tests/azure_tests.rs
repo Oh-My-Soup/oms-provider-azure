@@ -3,6 +3,11 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
+
 use oms_contracts::{
     ApprovalSeverity, AttemptId, AuthorizationDomain, BlobRef, BranchId, CanonicalMessage,
     CapabilitySpec, ConnectionEpoch, ContentBlock, ContentDigest, ContractSlot, DeliveryState,
@@ -14,25 +19,25 @@ use oms_contracts::{
     ToolResultBlock, TrustClass, TurnId,
 };
 use oms_provider_azure::{
+    AzureAuthKind, AzureError, AzureOpenAiResponsesConfig, AzureOpenAiResponsesProvider,
+    AzureReasoningEffort, AzureReasoningSummary, AzureServiceTier, EncodeOptions, FallbackReason,
+    FixedClock, InMemoryContributionResolver, LogicalCallIdAllocator, MalformedCorrelationKind,
+    PROVIDER_ID, PROVIDER_MODULE_ID, ParseContext, RequestReplayStrategy,
     encode_azure_responses_request, encode_azure_responses_request_with_options,
     parse_azure_deployment_name_map, parse_responses_chunks, resolve_azure_endpoint,
-    resolve_deployment_name, AzureAuthKind, AzureError, AzureOpenAiResponsesConfig,
-    AzureOpenAiResponsesProvider, AzureReasoningEffort, AzureReasoningSummary, AzureServiceTier,
-    EncodeOptions, FallbackReason, FixedClock, InMemoryContributionResolver,
-    LogicalCallIdAllocator, MalformedCorrelationKind, ParseContext, RequestReplayStrategy,
-    PROVIDER_ID, PROVIDER_MODULE_ID,
+    resolve_deployment_name,
 };
 use oms_sdk::{Provider, SdkError};
 use oms_security_runtime::{
-    canonical_origin, BrokerSecretEntry, LiveEpochFence, ProtectedSecret,
-    ScopedHttpCredentialBroker, StreamingLiteralRedactor,
+    BrokerSecretEntry, LiveEpochFence, ProtectedSecret, ScopedHttpCredentialBroker,
+    StreamingLiteralRedactor, canonical_origin,
 };
-use serde_json::{json, Value};
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+};
 use url::Url;
 
 // ============================================================================
@@ -120,7 +125,11 @@ fn build_scoped_broker(
     endpoint_url: &str,
     handle_name: &str,
     secret_literal: &str,
-) -> (SecretHandleId, BrokerSecretEntry, Arc<ScopedHttpCredentialBroker>) {
+) -> (
+    SecretHandleId,
+    BrokerSecretEntry,
+    Arc<ScopedHttpCredentialBroker>,
+) {
     let parsed = Url::parse(endpoint_url).expect("valid endpoint url");
     let origin = canonical_origin(&parsed).expect("canonical origin");
     let handle = SecretHandleId::new(handle_name).expect("valid handle");
@@ -143,7 +152,9 @@ fn build_scoped_broker(
     let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
         .expect("broker")
         .with_redactor(redactor);
-    broker.register_secret(entry.clone()).expect("register secret");
+    broker
+        .register_secret(entry.clone())
+        .expect("register secret");
 
     (handle, entry, Arc::new(broker))
 }
@@ -235,8 +246,14 @@ fn test_1_deployment_map_endpoint_builder_and_r19_api_key_query_rejection() {
         parsed_map.get("gpt-5.4").map(String::as_str),
         Some("prod-gpt54-eastus")
     );
-    assert_eq!(parsed_map.get("o3-mini").map(String::as_str), Some("dep-o3"));
-    assert_eq!(parsed_map.get("gpt-4.1").map(String::as_str), Some("dep-41"));
+    assert_eq!(
+        parsed_map.get("o3-mini").map(String::as_str),
+        Some("dep-o3")
+    );
+    assert_eq!(
+        parsed_map.get("gpt-4.1").map(String::as_str),
+        Some("dep-41")
+    );
 
     let affinity = ProviderAccountAffinity::new("acct-azure-ent").unwrap();
     let handle = SecretHandleId::new("azure-openai-api-key").unwrap();
@@ -258,7 +275,10 @@ fn test_1_deployment_map_endpoint_builder_and_r19_api_key_query_rejection() {
         resolve_deployment_name(&cfg_v1, "gpt-5.4"),
         "prod-gpt54-eastus"
     );
-    assert_eq!(resolve_deployment_name(&cfg_v1, "unmapped-model"), "unmapped-model");
+    assert_eq!(
+        resolve_deployment_name(&cfg_v1, "unmapped-model"),
+        "unmapped-model"
+    );
 
     // Explicit deployment override wins over map.
     let cfg_override = cfg_v1.clone().with_deployment_name("explicit-dep-override");
@@ -324,7 +344,13 @@ fn test_1_deployment_map_endpoint_builder_and_r19_api_key_query_rejection() {
     }
 
     // Reject malformed resource names (host/path injection).
-    for bad_res in ["", "-leading", "trailing-", "evil.com/path", "foo?api-key=x"] {
+    for bad_res in [
+        "",
+        "-leading",
+        "trailing-",
+        "evil.com/path",
+        "foo?api-key=x",
+    ] {
         let bad_cfg = AzureOpenAiResponsesConfig::from_resource(
             bad_res,
             "gpt-5.4",
@@ -387,8 +413,16 @@ async fn test_2_live_http_api_key_and_entra_bearer_multiturn_streaming() {
 
     // Run identical multi-turn exchange for BOTH auth kinds: ApiKeyHeader and EntraBearer!
     for (auth_kind, handle_name, secret_val) in [
-        (AzureAuthKind::ApiKeyHeader, "azure-api-key-handle", api_key_secret),
-        (AzureAuthKind::EntraBearer, "azure-entra-handle", entra_secret),
+        (
+            AzureAuthKind::ApiKeyHeader,
+            "azure-api-key-handle",
+            api_key_secret,
+        ),
+        (
+            AzureAuthKind::EntraBearer,
+            "azure-entra-handle",
+            entra_secret,
+        ),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -430,7 +464,10 @@ async fn test_2_live_http_api_key_and_entra_bearer_multiturn_streaming() {
         .with_instructions_override("Follow strict enterprise security rules.");
 
         let mut contrib_resolver = InMemoryContributionResolver::new();
-        let contrib_ref = BlobRef::new("blob:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        let contrib_ref = BlobRef::new(
+            "blob:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+        .unwrap();
         contrib_resolver.insert(contrib_ref.clone(), "Frozen org compliance policy.");
 
         let clock = Arc::new(FixedClock::new(1_700_200_100_000));
@@ -502,7 +539,13 @@ async fn test_2_live_http_api_key_and_entra_bearer_multiturn_streaming() {
             "gpt-5.4",
             vec![
                 plan1.messages[0].clone(),
-                mk_msg(2, Some(1), 1, MessageRole::Assistant, res1.assistant_content),
+                mk_msg(
+                    2,
+                    Some(1),
+                    1,
+                    MessageRole::Assistant,
+                    res1.assistant_content,
+                ),
                 mk_msg(
                     3,
                     Some(2),
@@ -575,10 +618,12 @@ async fn test_2_live_http_api_key_and_entra_bearer_multiturn_streaming() {
         assert_eq!(body1["reasoning"]["effort"], "xhigh");
         assert_eq!(body1["reasoning"]["summary"], "concise");
         assert_eq!(body1["service_tier"], "priority");
-        assert!(body1["instructions"]
-            .as_str()
-            .unwrap()
-            .contains("Frozen org compliance policy."));
+        assert!(
+            body1["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("Frozen org compliance policy.")
+        );
         assert!(body1.get("previous_response_id").is_none());
 
         // Verify Turn 2 body used valid continuation (`previous_response_id` + delta function_call_output only).
@@ -637,14 +682,28 @@ async fn test_3_scenario_12_continuation_404_and_local_expiry_clean_fallback() {
         let (mut s1, _) = listener.accept().await.expect("accept 1");
         let req1 = read_http_request(&mut s1).await;
         captured_srv.lock().unwrap().push(req1);
-        write_http_response(&mut s1, "200 OK", "text/event-stream", &[], sse_turn1.as_bytes()).await;
+        write_http_response(
+            &mut s1,
+            "200 OK",
+            "text/event-stream",
+            &[],
+            sse_turn1.as_bytes(),
+        )
+        .await;
 
         // Request 2: Turn 2 continuation attempt -> Azure returns 404 previous_response_not_found!
         let (mut s2, _) = listener.accept().await.expect("accept 2");
         let req2 = read_http_request(&mut s2).await;
         captured_srv.lock().unwrap().push(req2);
         let err_bytes = serde_json::to_vec(&err_404).unwrap();
-        write_http_response(&mut s2, "404 Not Found", "application/json", &[], &err_bytes).await;
+        write_http_response(
+            &mut s2,
+            "404 Not Found",
+            "application/json",
+            &[],
+            &err_bytes,
+        )
+        .await;
 
         // Request 3: Turn 2 clean fallback retry (no previous_response_id, full canonical history).
         let (mut s3, _) = listener.accept().await.expect("accept 3");
@@ -701,7 +760,13 @@ async fn test_3_scenario_12_continuation_404_and_local_expiry_clean_fallback() {
         "gpt-5.4",
         vec![
             plan1.messages[0].clone(),
-            mk_msg(2, Some(1), 1, MessageRole::Assistant, res1.assistant_content),
+            mk_msg(
+                2,
+                Some(1),
+                1,
+                MessageRole::Assistant,
+                res1.assistant_content,
+            ),
             mk_msg(
                 3,
                 Some(2),
@@ -744,7 +809,11 @@ async fn test_3_scenario_12_continuation_404_and_local_expiry_clean_fallback() {
     server.await.expect("server join");
 
     let reqs = captured.lock().unwrap();
-    assert_eq!(reqs.len(), 3, "expected turn1 + 404 continuation + fallback retry");
+    assert_eq!(
+        reqs.len(),
+        3,
+        "expected turn1 + 404 continuation + fallback retry"
+    );
 
     // Attempt 2 carried `previous_response_id` + delta only.
     let attempt_cont: Value = serde_json::from_slice(&reqs[1].body).unwrap();
@@ -770,7 +839,8 @@ async fn test_3_scenario_12_continuation_404_and_local_expiry_clean_fallback() {
     assert!(!fb_json_str.contains("Private thought"));
 
     // Also verify pre-flight Scenario 12 fallback when TTL expires OR projection_digest mismatches!
-    let encoded_expired = encode_azure_responses_request(&config, &plan2, 1_700_300_060_000).unwrap();
+    let encoded_expired =
+        encode_azure_responses_request(&config, &plan2, 1_700_300_060_000).unwrap();
     assert_eq!(
         encoded_expired.strategy,
         RequestReplayStrategy::CanonicalFullHistoryFallback {
@@ -859,9 +929,10 @@ async fn test_4_b4_duplicate_and_missing_native_call_id_rejected_fail_closed() {
         }
         other => panic!("expected MalformedNativeCorrelation, got {other:?}"),
     }
-    assert!(!events_dup
-        .iter()
-        .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_))));
+    assert!(!events_dup.iter().any(|e| matches!(
+        e,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+    )));
 
     // Case B: Missing / whitespace native `call_id` rejected fail-closed without fabricating IDs.
     let sse_missing = concat!(
@@ -892,9 +963,10 @@ async fn test_4_b4_duplicate_and_missing_native_call_id_rejected_fail_closed() {
             ..
         }
     ));
-    assert!(!events_miss
-        .iter()
-        .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_))));
+    assert!(!events_miss.iter().any(|e| matches!(
+        e,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+    )));
 
     // Case C: `response.failed` SSE event surfaces typed `ProviderResponseFailed`.
     let sse_failed = concat!(
@@ -1129,7 +1201,8 @@ async fn test_6_utf8_multibyte_split_across_sse_chunks_lossless() {
 
     let base_url = format!("http://{addr}/openai/v1");
     let resolved_url = format!("http://{addr}/openai/v1/responses");
-    let (handle, _entry, broker) = build_scoped_broker(&resolved_url, "az-utf8-live", "secret-utf8");
+    let (handle, _entry, broker) =
+        build_scoped_broker(&resolved_url, "az-utf8-live", "secret-utf8");
     let live_cfg = AzureOpenAiResponsesConfig::from_base_url(
         &base_url,
         "gpt-5.4",
@@ -1178,18 +1251,26 @@ fn test_7_oms_module_toml_manifest_contract_validation() {
 
     let iface = &manifest.interfaces[0];
     assert_eq!(iface.slot, ContractSlot::Provider);
-    assert!(iface
-        .negotiated_features
-        .contains(&"streaming_sse".to_owned()));
-    assert!(iface
-        .negotiated_features
-        .contains(&"continuation_fallback".to_owned()));
-    assert!(iface
-        .negotiated_features
-        .contains(&"azure_deployment_routing".to_owned()));
-    assert!(iface
-        .negotiated_features
-        .contains(&"entra_bearer_auth".to_owned()));
+    assert!(
+        iface
+            .negotiated_features
+            .contains(&"streaming_sse".to_owned())
+    );
+    assert!(
+        iface
+            .negotiated_features
+            .contains(&"continuation_fallback".to_owned())
+    );
+    assert!(
+        iface
+            .negotiated_features
+            .contains(&"azure_deployment_routing".to_owned())
+    );
+    assert!(
+        iface
+            .negotiated_features
+            .contains(&"entra_bearer_auth".to_owned())
+    );
 
     // Verify all declared NetworkConnect capabilities enforce RedirectPolicy::DenyAll (B5).
     let net_caps: Vec<_> = iface
@@ -1306,8 +1387,18 @@ async fn test_8_projection_constraints_and_six_identity_separation() {
 
     let constraints = provider.projection_constraints(&plan).await.unwrap();
     assert_eq!(constraints.atomic_exchange_groups, vec![vec![3, 4]]);
-    assert!(constraints.protected_spans.iter().any(|s| s.start_entry == 1 && s.end_entry == 1));
-    assert!(constraints.protected_spans.iter().any(|s| s.start_entry == 3 && s.end_entry == 4));
+    assert!(
+        constraints
+            .protected_spans
+            .iter()
+            .any(|s| s.start_entry == 1 && s.end_entry == 1)
+    );
+    assert!(
+        constraints
+            .protected_spans
+            .iter()
+            .any(|s| s.start_entry == 3 && s.end_entry == 4)
+    );
     assert!(constraints.warm_prefix_boundaries.contains(&0));
     assert!(constraints.warm_prefix_boundaries.contains(&3));
     assert!(constraints.estimated_input_cost > 0);
@@ -1349,9 +1440,10 @@ async fn test_8_projection_constraints_and_six_identity_separation() {
         res.tool_calls[0].provider_item_id,
         Some(ProviderItemId::new("ws_01").unwrap())
     );
-    assert!(res
-        .replay_attachments
-        .iter()
-        .any(|a| a.replay_mode == ReplayMode::CorrelationMetadata));
+    assert!(
+        res.replay_attachments
+            .iter()
+            .any(|a| a.replay_mode == ReplayMode::CorrelationMetadata)
+    );
     assert!(res.continuation.is_some());
 }

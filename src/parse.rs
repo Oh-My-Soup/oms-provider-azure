@@ -2,18 +2,22 @@
 //! JSON fallback parser, and RFC-0001 B4 native `(call_id, item_id)` correlation
 //! enforcement (Scenario 2).
 
-use crate::config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID};
-use crate::error::{AzureError, MalformedCorrelationKind};
+use std::collections::{BTreeMap, HashMap};
+
 use oms_contracts::{
     BlobRef, ConnectionEpoch, ContentBlock, ContentDigest, Continuation, ExecutionOwner,
-    LogicalCallId, ModuleId, ProviderCallId, ProviderEvent, ProviderFinishReason, ProviderItemId,
-    ProviderTurnResult, ReplayAttachment, ReplayCompatibilityKey, ReplayMode, TokenUsage,
-    ToolCallSpec, TurnId, PROVIDER_ATTACHMENT_VERSION,
+    LogicalCallId, ModuleId, PROVIDER_ATTACHMENT_VERSION, ProviderCallId, ProviderEvent,
+    ProviderFinishReason, ProviderItemId, ProviderTurnResult, ReplayAttachment,
+    ReplayCompatibilityKey, ReplayMode, TokenUsage, ToolCallSpec, TurnId,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
+
+use crate::{
+    config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID},
+    error::{AzureError, MalformedCorrelationKind},
+};
 
 /// Contextual metadata needed to mint durable [`ReplayAttachment`]s and ephemeral
 /// [`Continuation`]s during response parsing.
@@ -177,10 +181,7 @@ impl AzureSseParser {
                 .to_owned();
             cursor = nl_idx + 1;
 
-            if self
-                .process_line(&line, ctx, id_alloc, event_tx)
-                .await?
-            {
+            if self.process_line(&line, ctx, id_alloc, event_tx).await? {
                 self.done = true;
                 break;
             }
@@ -654,10 +655,8 @@ async fn ingest_response_object(
     if let Some(status) = response.get("status").and_then(Value::as_str) {
         acc.status = Some(status.to_owned());
         if status == "failed" {
-            let (code, message) = extract_error_fields(
-                response.get("error"),
-                "Azure OpenAI response status failed",
-            );
+            let (code, message) =
+                extract_error_fields(response.get("error"), "Azure OpenAI response status failed");
             return Err(AzureError::ProviderResponseFailed { code, message });
         }
     }
@@ -781,12 +780,24 @@ fn ingest_output_item(
 
             match acc.items.get_mut(&output_index) {
                 Some(OutputItemState::FunctionCall(existing)) => {
-                    if existing.raw_call_id.as_deref().unwrap_or("").trim().is_empty() {
+                    if existing
+                        .raw_call_id
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .is_empty()
+                    {
                         if let Some(cid) = raw_call_id {
                             existing.raw_call_id = Some(cid);
                         }
                     }
-                    if existing.raw_item_id.as_deref().unwrap_or("").trim().is_empty() {
+                    if existing
+                        .raw_item_id
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .is_empty()
+                    {
                         if let Some(iid) = raw_item_id {
                             existing.raw_item_id = Some(iid);
                         }
@@ -1059,7 +1070,11 @@ async fn finalize_turn(
     let replay_attachments =
         build_replay_attachments(ctx, acc.response_id.as_deref(), &tool_calls)?;
     for att in &replay_attachments {
-        send_event(event_tx, ProviderEvent::ReplayAttachmentProduced(att.clone())).await?;
+        send_event(
+            event_tx,
+            ProviderEvent::ReplayAttachmentProduced(att.clone()),
+        )
+        .await?;
     }
 
     let continuation = acc.response_id.as_ref().map(|resp_id| Continuation {

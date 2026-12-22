@@ -1,0 +1,11 @@
+include = ["**/*.toml"]
+exclude = ["target/**"]
+
+[formatting]
+column_width = 100
+indent_string = "    "
+reorder_arrays = true
+
+[[rule]]
+include = ["oms-module.toml"]
+formatting = { reorder_arrays = false }

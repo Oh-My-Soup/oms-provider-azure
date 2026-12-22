@@ -1,8 +1,9 @@
 //! Error definitions for `oms-provider-azure` (RFC-0001 v5 §4.4 Slot 1, B4, B5, R19).
 
+use std::fmt;
+
 use oms_contracts::{ContractError, LogicalCallId};
 use oms_sdk::SdkError;
-use std::fmt;
 use thiserror::Error;
 
 /// Classification of an RFC-0001 B4 malformed native correlation failure (Scenario 2).
