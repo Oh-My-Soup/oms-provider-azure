@@ -855,3 +855,35 @@ async fn a_call_that_the_token_limit_cut_off_does_not_run() {
         json!({"n": 1})
     );
 }
+
+#[tokio::test]
+async fn items_with_new_ids_in_the_complete_response_are_stored_once() {
+    let call = |id: &str| {
+        json!({
+            "type": "function_call", "id": id, "call_id": "call_1", "name": "read_file",
+            "arguments": "{\"path\":\"a.rs\"}"
+        })
+    };
+    let body = [
+        frame(&json!({
+            "type": "response.output_text.delta", "output_index": 0, "item_id": "msg_a",
+            "delta": "Hello"
+        })),
+        frame(&json!({
+            "type": "response.output_item.done", "output_index": 1, "item": call("fc_a")
+        })),
+        frame(&json!({"type": "response.completed", "response": {
+            "id": "resp_1", "status": "completed", "output": [
+                {"type": "message", "id": "msg_b",
+                 "content": [{"type": "output_text", "text": "Hello"}]},
+                call("fc_b")
+            ]
+        }})),
+    ]
+    .concat();
+    let (result, _) = run_body(&body).await;
+    let result = result.unwrap();
+    assert_eq!(result.assistant_content.len(), 2);
+    assert_eq!(result.assistant_content[0], text("Hello"));
+    assert_eq!(result.tool_calls.len(), 1);
+}

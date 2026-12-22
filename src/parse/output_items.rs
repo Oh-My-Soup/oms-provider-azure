@@ -165,6 +165,12 @@ pub(super) async fn ingest_response_object(
             Vec::new()
         };
         let preexisting_indices: HashSet<usize> = acc.items.keys().copied().collect();
+        // Streamed items that an item of this response names by its ID.
+        let known_indices: HashSet<usize> = output_arr
+            .iter()
+            .filter_map(|item| item.get("id").and_then(Value::as_str))
+            .filter_map(|id| acc.item_id_to_index.get(id.trim()).copied())
+            .collect();
         let mut claimed_indices: HashSet<usize> = HashSet::new();
 
         for (idx, item) in output_arr.iter().enumerate() {
@@ -212,32 +218,18 @@ pub(super) async fn ingest_response_object(
                 .filter(|existing_idx| !claimed_indices.contains(existing_idx))
             {
                 existing_idx
-            } else if let Some(matched_idx) = match_streamed_item_without_item_id(
-                acc,
-                idx,
-                item_type,
-                call_id_opt,
-                &preexisting_indices,
-                &claimed_indices,
-            ) {
+            } else if let Some(matched_idx) =
+                match_streamed_item(acc, idx, item_type, call_id_opt, |streamed_idx| {
+                    preexisting_indices.contains(&streamed_idx)
+                        && !claimed_indices.contains(&streamed_idx)
+                        && !known_indices.contains(&streamed_idx)
+                })
+            {
                 matched_idx
             } else if !acc.items.contains_key(&idx) {
                 idx
             } else {
-                let same_kind = match (acc.items.get(&idx), item_type) {
-                    (Some(OutputItemState::Text { .. }), "message")
-                    | (Some(OutputItemState::FunctionCall(_)), "function_call")
-                    | (Some(OutputItemState::Reasoning { .. }), "reasoning") => true,
-                    (Some(OutputItemState::ProviderCall { tool_name, .. }), _) => {
-                        tool_name == item_type
-                    }
-                    _ => false,
-                };
-                if same_kind && item_id_opt.is_none() && !claimed_indices.contains(&idx) {
-                    idx
-                } else {
-                    acc.next_free_index()
-                }
+                acc.next_free_index()
             };
 
             claimed_indices.insert(target_idx);
@@ -490,60 +482,39 @@ pub(super) fn ingest_output_item(
     Ok(())
 }
 
-fn match_streamed_item_without_item_id(
+/// Find the streamed item that an item of the complete response repeats, when its ID is not known.
+///
+/// Events can lack the item ID, and some servers give each item a new ID in the complete response.
+/// A call is found by its `call_id`, and any other item by its position, which is the
+/// `output_index` of its events.
+fn match_streamed_item(
     acc: &StreamAccumulator,
     idx: usize,
     item_type: &str,
-    call_id_opt: Option<&str>,
-    preexisting_indices: &HashSet<usize>,
-    claimed_indices: &HashSet<usize>,
+    call_id: Option<&str>,
+    is_unmatched: impl Fn(usize) -> bool,
 ) -> Option<usize> {
-    // Match `function_call` items streamed without an `item.id` by `(kind, call_id)`
-    // against unclaimed preexisting streamed items so `response.completed` supplying
-    // `id: Some("fc_...")` merges cleanly instead of duplicating into a false `DuplicateCallId`.
-    if item_type == "function_call" {
-        if let Some(call_id) = call_id_opt {
-            let matches_fc = |candidate_idx: usize| -> bool {
-                preexisting_indices.contains(&candidate_idx)
-                    && !claimed_indices.contains(&candidate_idx)
-                    && matches!(
-                        acc.items.get(&candidate_idx),
-                        Some(OutputItemState::FunctionCall(fc))
-                            if fc.raw_item_id.as_deref().map(str::trim).is_none_or(str::is_empty)
-                                && fc.raw_call_id.as_deref().map(str::trim) == Some(call_id)
-                    )
-            };
-            if matches_fc(idx) {
-                return Some(idx);
-            }
-            for &candidate_idx in acc.items.keys() {
-                if matches_fc(candidate_idx) {
-                    return Some(candidate_idx);
-                }
-            }
-        }
-        return None;
-    }
-
-    // For streamed `message` / `reasoning` / hosted-tool items created without an `item_id`, merge
-    // at `idx` when `idx` is an unclaimed preexisting item of the same kind that had
-    // no `item_id` recorded during streaming.
-    if preexisting_indices.contains(&idx)
-        && !claimed_indices.contains(&idx)
-        && !acc.item_id_to_index.values().any(|&value| value == idx)
-    {
-        let same_kind = match (acc.items.get(&idx), item_type) {
-            (Some(OutputItemState::Text { .. }), "message")
-            | (Some(OutputItemState::Reasoning { .. }), "reasoning") => true,
-            (Some(OutputItemState::ProviderCall { tool_name, .. }), _) => tool_name == item_type,
-            _ => false,
+    if item_type == "function_call" && call_id.is_some() {
+        let has_call_id = |item: &OutputItemState| {
+            matches!(item, OutputItemState::FunctionCall(fc)
+                if fc.raw_call_id.as_deref().map(str::trim) == call_id)
         };
-        if same_kind {
-            return Some(idx);
+        let same_call = acc
+            .items
+            .iter()
+            .find(|&(&streamed_idx, item)| is_unmatched(streamed_idx) && has_call_id(item));
+        if let Some((&streamed_idx, _)) = same_call {
+            return Some(streamed_idx);
         }
     }
 
-    None
+    let is_same_kind = match acc.items.get(&idx)? {
+        OutputItemState::Text { .. } => item_type == "message",
+        OutputItemState::Reasoning { .. } => item_type == "reasoning",
+        OutputItemState::FunctionCall(_) => item_type == "function_call",
+        OutputItemState::ProviderCall { tool_name, .. } => tool_name == item_type,
+    };
+    (is_same_kind && is_unmatched(idx)).then_some(idx)
 }
 
 fn parse_token_usage(val: &Value) -> Option<TokenUsage> {
