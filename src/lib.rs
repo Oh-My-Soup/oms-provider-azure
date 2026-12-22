@@ -35,7 +35,6 @@ pub mod encode;
 pub mod error;
 pub mod parse;
 pub mod provider;
-mod scrub;
 
 pub use config::{
     AZURE_OPENAI_RESPONSES_API_FAMILY, AtomicEpochProvider, AzureAuthKind,

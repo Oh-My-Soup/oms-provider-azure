@@ -13,14 +13,19 @@
 //! - Host-owned `function_call_output` items are emitted strictly in canonical call order
 //!   correlated by native [`oms_contracts::ProviderCallId`].
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use oms_contracts::{
-    BlobRef, CanonicalMessage, ConnectionEpoch, ContentBlock, ContentDigest, ExecutionOwner,
-    InjectionReceipt, LogicalCallId, MessageRole, PromptRegion, ProviderCallId,
-    ProviderRequestPlan, ReplayCompatibilityKey, ToolCallSpec, ToolDescriptor, ToolOutcome,
-    ToolResultBlock,
+    CanonicalMessage, ConnectionEpoch, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId,
+    MessageRole, ProviderCallId, ProviderRequestPlan, ReplayCompatibilityKey, ToolCallSpec,
+    ToolDescriptor, ToolResultBlock,
 };
+pub use oms_provider_support::encode_tool_outcome;
+use oms_provider_support::{
+    MissingNativeCallId, collect_contributions, extract_host_call_order, join_instructions,
+    order_tool_results,
+};
+pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -28,36 +33,8 @@ use crate::{
         AzureOpenAiResponsesConfig, PROVIDER_MODULE_ID, resolve_azure_endpoint,
         resolve_deployment_name,
     },
-    error::{AzureError, MalformedCorrelationKind},
+    error::{AzureError, MalformedCorrelationKind, scrub_error_label},
 };
-
-/// Optional resolver for frozen [`InjectionReceipt`] payload bytes not already inlined
-/// inside [`ProviderRequestPlan::messages`].
-pub trait ContributionResolver: Send + Sync {
-    fn resolve_contribution(&self, receipt: &InjectionReceipt) -> Option<String>;
-}
-
-/// Simple in-memory [`ContributionResolver`] keyed by [`BlobRef`].
-#[derive(Debug, Default, Clone)]
-pub struct InMemoryContributionResolver {
-    blobs: BTreeMap<BlobRef, String>,
-}
-
-impl InMemoryContributionResolver {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn insert(&mut self, blob_ref: BlobRef, rendered_text: impl Into<String>) {
-        self.blobs.insert(blob_ref, rendered_text.into());
-    }
-}
-
-impl ContributionResolver for InMemoryContributionResolver {
-    fn resolve_contribution(&self, receipt: &InjectionReceipt) -> Option<String> {
-        self.blobs.get(&receipt.rendered_content_ref).cloned()
-    }
-}
 
 /// Options controlling request encoding (time, connection epoch fencing, forced fallback,
 /// and frozen contribution lookup).
@@ -170,103 +147,19 @@ pub fn compute_projection_digest(
     plan: &ProviderRequestPlan,
     covered_entries: &[u64],
 ) -> ContentDigest {
-    let compat_key = config.compatibility_key();
     let deployment_name = resolve_deployment_name(config, effective_model(config, plan));
-
-    let msg_by_id: HashMap<u64, &CanonicalMessage> = plan
-        .messages
-        .iter()
-        .map(|msg| (msg.entry_id, msg))
-        .collect();
-
-    let covered_msgs: Vec<Value> = covered_entries
-        .iter()
-        .filter_map(|id| msg_by_id.get(id))
-        .map(|msg| {
-            let receipt_fingerprints: Vec<Value> = msg
-                .injection_receipts
-                .iter()
-                .map(receipt_immutable_fingerprint)
-                .collect();
-            json!({
-                "entry_id": msg.entry_id,
-                "parent_entry_id": msg.parent_entry_id,
-                "role": msg.role,
-                "content": msg.content,
-                "receipts": receipt_fingerprints,
-            })
-        })
-        .collect();
-
-    let tools_fingerprint: Vec<Value> = plan
-        .tools
-        .iter()
-        .map(|tool| {
-            json!({
-                "tool_id": tool.tool_id,
-                "description": tool.description,
-                "input_schema_json": tool.input_schema_json,
-            })
-        })
-        .collect();
-
-    let mut prefix_receipts: Vec<&InjectionReceipt> = plan
-        .rendered_contributions
-        .iter()
-        .filter(|receipt| {
-            matches!(
-                receipt.placement,
-                PromptRegion::SystemInstructions
-                    | PromptRegion::ToolDefs
-                    | PromptRegion::SessionStartMemory
-                    | PromptRegion::CompactionEpoch
-            )
-        })
-        .collect();
-    prefix_receipts.sort_by(|left, right| {
-        (
-            left.placement,
-            left.ordering_key.as_str(),
-            left.injection_id.as_str(),
-        )
-            .cmp(&(
-                right.placement,
-                right.ordering_key.as_str(),
-                right.injection_id.as_str(),
-            ))
-    });
-    let receipts_fingerprint: Vec<Value> = prefix_receipts
-        .into_iter()
-        .map(receipt_immutable_fingerprint)
-        .collect();
-
-    let canonical_payload = json!({
-        "compatibility_key": compat_key,
-        "deployment_name": deployment_name,
-        "instructions_override": config.instructions_override,
-        "reasoning_effort": config.reasoning_effort,
-        "reasoning_summary": config.reasoning_summary,
-        "service_tier": config.service_tier,
-        "tools": tools_fingerprint,
-        "prefix_contributions": receipts_fingerprint,
-        "messages": covered_msgs,
-    });
-
-    let bytes = serde_json::to_vec(&canonical_payload).unwrap_or_default();
-    ContentDigest::sha256_of(&bytes)
-}
-
-fn receipt_immutable_fingerprint(receipt: &InjectionReceipt) -> Value {
-    json!({
-        "injection_id": receipt.injection_id,
-        "module_digest": receipt.module_digest,
-        "config_digest": receipt.config_digest,
-        "renderer_version": receipt.renderer_version,
-        "placement": receipt.placement,
-        "ordering_key": receipt.ordering_key,
-        "rendered_content_digest": receipt.rendered_content_digest,
-        "visibility_scope": receipt.visibility_scope,
-    })
+    oms_provider_support::compute_projection_digest(
+        plan,
+        covered_entries,
+        &config.compatibility_key(),
+        [
+            ("deployment_name", json!(deployment_name)),
+            ("instructions_override", json!(config.instructions_override)),
+            ("reasoning_effort", json!(config.reasoning_effort)),
+            ("reasoning_summary", json!(config.reasoning_summary)),
+            ("service_tier", json!(config.service_tier)),
+        ],
+    )
 }
 
 /// Encode a frozen [`ProviderRequestPlan`] into an Azure `OpenAI` Responses API JSON request.
@@ -340,14 +233,14 @@ pub fn encode_azure_responses_request_with_options(
     }
 
     // Deterministically order & deduplicate non-embedded frozen prompt contributions.
-    let (system_contributions, developer_contributions) = collect_extra_contributions(
+    let (system_contributions, developer_contributions) = collect_contributions(
         plan,
         &embedded_injection_ids,
         options.contribution_resolver,
         matches!(strategy, RequestReplayStrategy::Continuation),
     );
 
-    let instructions = build_instructions(
+    let instructions = join_instructions(
         config.instructions_override.as_deref(),
         &system_contributions,
     );
@@ -536,92 +429,6 @@ fn evaluate_continuation(
     Ok((prev_id.to_owned(), delta_start))
 }
 
-fn collect_extra_contributions(
-    plan: &ProviderRequestPlan,
-    embedded_injection_ids: &HashSet<&str>,
-    resolver: Option<&dyn ContributionResolver>,
-    is_continuation_mode: bool,
-) -> (Vec<String>, Vec<String>) {
-    let Some(resolver) = resolver else {
-        return (Vec::new(), Vec::new());
-    };
-
-    let mut ordered: Vec<&InjectionReceipt> = plan.rendered_contributions.iter().collect();
-    ordered.sort_by(|left, right| {
-        (
-            left.placement,
-            left.ordering_key.as_str(),
-            left.injection_id.as_str(),
-        )
-            .cmp(&(
-                right.placement,
-                right.ordering_key.as_str(),
-                right.injection_id.as_str(),
-            ))
-    });
-
-    let mut seen_keys: HashSet<(&str, &str)> = HashSet::new();
-    let mut system_parts = Vec::new();
-    let mut developer_parts = Vec::new();
-
-    for receipt in ordered {
-        if embedded_injection_ids.contains(receipt.injection_id.as_str()) {
-            continue;
-        }
-        let dedup_key = (
-            receipt.injection_id.as_str(),
-            receipt.rendered_content_digest.as_hex(),
-        );
-        if !seen_keys.insert(dedup_key) {
-            continue;
-        }
-        let Some(text) = resolver.resolve_contribution(receipt) else {
-            continue;
-        };
-        if text.is_empty() {
-            continue;
-        }
-
-        match receipt.placement {
-            PromptRegion::SystemInstructions => system_parts.push(text),
-            PromptRegion::TurnLocalRecall | PromptRegion::VolatileTail => {
-                developer_parts.push(text);
-            }
-            PromptRegion::ToolDefs
-            | PromptRegion::SessionStartMemory
-            | PromptRegion::HistoricalExchanges
-            | PromptRegion::CompactionEpoch => {
-                if !is_continuation_mode {
-                    developer_parts.push(text);
-                }
-            }
-        }
-    }
-
-    (system_parts, developer_parts)
-}
-
-fn build_instructions(
-    override_str: Option<&str>,
-    system_contributions: &[String],
-) -> Option<String> {
-    let mut parts: Vec<&str> = Vec::new();
-    if let Some(text) = override_str.map(str::trim).filter(|text| !text.is_empty()) {
-        parts.push(text);
-    }
-    for contrib in system_contributions {
-        let trimmed = contrib.trim();
-        if !trimmed.is_empty() {
-            parts.push(trimmed);
-        }
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("\n\n"))
-    }
-}
-
 /// Map a canonical [`ToolDescriptor`] to an Azure `OpenAI` Responses function tool definition.
 pub fn encode_tool_descriptor(desc: &ToolDescriptor) -> Value {
     json!({
@@ -631,18 +438,6 @@ pub fn encode_tool_descriptor(desc: &ToolDescriptor) -> Value {
         "parameters": desc.input_schema_json,
         "strict": false,
     })
-}
-
-fn extract_host_call_order(msg: &CanonicalMessage) -> Vec<(LogicalCallId, Option<ProviderCallId>)> {
-    msg.content
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::ToolCall(spec) if spec.execution_owner == ExecutionOwner::Host => {
-                Some((spec.logical_call_id, spec.provider_call_id.clone()))
-            }
-            _ => None,
-        })
-        .collect()
 }
 
 fn encode_message_slice(
@@ -791,7 +586,8 @@ fn encode_message_slice(
                             native_call_id: None,
                             detail: format!(
                                 "cannot replay host tool call `{}` ({}) without native ProviderCallId",
-                                spec.tool_name, spec.logical_call_id
+                                scrub_error_label(&spec.tool_name),
+                                spec.logical_call_id
                             ),
                         })?;
 
@@ -842,162 +638,26 @@ fn emit_ordered_tool_results(
     expected_call_order: &[(LogicalCallId, Option<ProviderCallId>)],
     out_items: &mut Vec<Value>,
 ) -> Result<(), AzureError> {
-    let mut resolved: Vec<(usize, &ToolResultBlock, String)> = Vec::with_capacity(results.len());
-    for (orig_idx, result) in results.iter().enumerate() {
-        let native_id = result
-            .provider_call_id
-            .as_ref()
-            .or_else(|| call_id_by_logical.get(&result.logical_call_id))
-            .map(|id| id.as_str().trim().to_owned())
-            .filter(|text| !text.is_empty())
-            .ok_or_else(|| AzureError::MalformedNativeCorrelation {
-                kind: MalformedCorrelationKind::MissingOrEmptyCallId,
-                logical_call_ids: vec![result.logical_call_id],
-                native_call_id: None,
-                detail: format!(
-                    "cannot encode function_call_output for `{}` ({}) without native ProviderCallId",
-                    result.tool_name, result.logical_call_id
-                ),
-            })?;
-        resolved.push((orig_idx, result, native_id));
-    }
+    let ordered = order_tool_results(results, call_id_by_logical, expected_call_order).map_err(
+        |MissingNativeCallId { result }| AzureError::MalformedNativeCorrelation {
+            kind: MalformedCorrelationKind::MissingOrEmptyCallId,
+            logical_call_ids: vec![result.logical_call_id],
+            native_call_id: None,
+            detail: format!(
+                "cannot encode function_call_output for `{}` ({}) without native ProviderCallId",
+                scrub_error_label(&result.tool_name),
+                result.logical_call_id
+            ),
+        },
+    )?;
 
-    resolved.sort_by_key(|(orig_idx, result, native_id)| {
-        let canonical_pos = expected_call_order
-            .iter()
-            .position(|(expected_logical, expected_native)| {
-                *expected_logical == result.logical_call_id
-                    || expected_native
-                        .as_ref()
-                        .is_some_and(|n| n.as_str() == native_id.as_str())
-            })
-            .unwrap_or(usize::MAX);
-        (canonical_pos, *orig_idx)
-    });
-
-    let mut emitted_call_ids: HashSet<String> = HashSet::new();
-    for (_orig_idx, result, native_id) in resolved {
-        if !emitted_call_ids.insert(native_id.clone()) {
-            continue;
-        }
-        let output_str = encode_tool_outcome(&result.outcome);
+    for (native_id, result) in ordered {
         out_items.push(json!({
             "type": "function_call_output",
             "call_id": native_id,
-            "output": output_str,
+            "output": encode_tool_outcome(&result.outcome),
         }));
     }
 
     Ok(())
-}
-
-/// Encode a canonical [`ToolOutcome`] into Azure Responses `function_call_output.output`
-/// while preserving RFC-0001 §3.2 non-empty content invariants for failures/denials/unknowns.
-pub fn encode_tool_outcome(outcome: &ToolOutcome) -> String {
-    match outcome {
-        ToolOutcome::Completed { output } => {
-            let mut text_segments: Vec<String> = Vec::new();
-            for block in &output.content_blocks {
-                match block {
-                    ContentBlock::Text { text } => text_segments.push(text.clone()),
-                    ContentBlock::Redacted { reason, .. } => {
-                        text_segments.push(format!("[redacted: {reason}]"));
-                    }
-                    ContentBlock::ArtifactRef {
-                        blob_ref,
-                        media_type,
-                        label,
-                    } => {
-                        let display = label.as_deref().unwrap_or(blob_ref.as_str());
-                        text_segments.push(format!("[artifact: {display} ({media_type})]"));
-                    }
-                    ContentBlock::ImageRef {
-                        blob_ref,
-                        media_type,
-                    } => {
-                        text_segments.push(format!("[image_ref: {media_type} {blob_ref}]"));
-                    }
-                    ContentBlock::Reasoning { .. }
-                    | ContentBlock::ToolCall(_)
-                    | ContentBlock::ToolResult(_) => {}
-                }
-            }
-            let joined = text_segments.join("\n");
-            if !joined.is_empty() {
-                joined
-            } else if !output.details_json.is_null() {
-                serde_json::to_string(&output.details_json).unwrap_or_else(|_| "{}".to_owned())
-            } else if output.is_error {
-                "tool execution failed".to_owned()
-            } else {
-                String::new()
-            }
-        }
-        ToolOutcome::Failed {
-            error_code,
-            message,
-            retryable,
-        } => {
-            let non_empty_msg = if message.trim().is_empty() {
-                "tool execution failed"
-            } else {
-                message.as_str()
-            };
-            serde_json::to_string(&json!({
-                "status": "failed",
-                "error_code": error_code,
-                "message": non_empty_msg,
-                "retryable": retryable,
-            }))
-            .unwrap_or_else(|_| non_empty_msg.to_owned())
-        }
-        ToolOutcome::Denied {
-            reason,
-            hard_denial,
-        } => {
-            let non_empty = if reason.trim().is_empty() {
-                "tool execution denied"
-            } else {
-                reason.as_str()
-            };
-            serde_json::to_string(&json!({
-                "status": "denied",
-                "reason": non_empty,
-                "hard_denial": hard_denial,
-            }))
-            .unwrap_or_else(|_| non_empty.to_owned())
-        }
-        ToolOutcome::Cancelled {
-            reason,
-            non_execution_proven,
-        } => {
-            let non_empty = if reason.trim().is_empty() {
-                "tool execution cancelled"
-            } else {
-                reason.as_str()
-            };
-            serde_json::to_string(&json!({
-                "status": "cancelled",
-                "reason": non_empty,
-                "non_execution_proven": non_execution_proven,
-            }))
-            .unwrap_or_else(|_| non_empty.to_owned())
-        }
-        ToolOutcome::OutcomeUnknown {
-            reason,
-            last_observed_state,
-        } => {
-            let non_empty = if reason.trim().is_empty() {
-                "tool execution outcome unknown"
-            } else {
-                reason.as_str()
-            };
-            serde_json::to_string(&json!({
-                "status": "outcome_unknown",
-                "reason": non_empty,
-                "last_observed_state": last_observed_state,
-            }))
-            .unwrap_or_else(|_| non_empty.to_owned())
-        }
-    }
 }

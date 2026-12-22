@@ -1,33 +1,20 @@
 //! Error definitions for `oms-provider-azure` (RFC-0001 v5 §4.4 Slot 1, B4, B5, R19).
 
-use std::fmt;
-
 use oms_contracts::{ContractError, LogicalCallId};
+pub use oms_provider_support::MalformedCorrelationKind;
+use oms_provider_support::{
+    ErrorCodeField, ErrorScrub, JsonErrorFormat, LogicalCallIdsExhausted, REDACTED_CREDENTIAL,
+};
 use oms_sdk::SdkError;
 use thiserror::Error;
 
-use crate::scrub;
-
-/// Classification of an RFC-0001 B4 malformed native correlation failure (Scenario 2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MalformedCorrelationKind {
-    /// Host-owned function call omitted or sent an empty/whitespace native `call_id`.
-    MissingOrEmptyCallId,
-    /// Two or more host-owned function calls in the same batch shared a native `call_id`.
-    DuplicateCallId,
-    /// Streamed events for the same output item supplied conflicting non-empty native `call_id`s.
-    ConflictingCallId,
-}
-
-impl fmt::Display for MalformedCorrelationKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MissingOrEmptyCallId => f.write_str("missing_or_empty_call_id"),
-            Self::DuplicateCallId => f.write_str("duplicate_call_id"),
-            Self::ConflictingCallId => f.write_str("conflicting_call_id"),
-        }
-    }
-}
+/// Error values of Azure responses.
+pub(crate) const ERROR_FORMAT: JsonErrorFormat = JsonErrorFormat::new(ErrorCodeField::Code)
+    .with_scrub(ErrorScrub {
+        label: scrub_error_label,
+        message: scrub_error_message,
+        raw_body: scrub_raw_body_excerpt,
+    });
 
 /// Typed errors produced by [`crate::AzureOpenAiResponsesProvider`], Azure endpoint
 /// resolution, request encoding, and SSE/JSON response parsing.
@@ -99,6 +86,12 @@ impl AzureError {
     }
 }
 
+impl From<LogicalCallIdsExhausted> for AzureError {
+    fn from(error: LogicalCallIdsExhausted) -> Self {
+        Self::IdOverflow(error.to_string())
+    }
+}
+
 impl From<AzureError> for SdkError {
     fn from(err: AzureError) -> Self {
         match err {
@@ -144,7 +137,7 @@ fn scrub_azure_api_keys(input: &str) -> String {
             .then(|| match_azure_api_key(bytes, pos))
             .flatten()
         {
-            out.push_str("[REDACTED]");
+            out.push_str(REDACTED_CREDENTIAL);
             pos = key_end;
         } else {
             out.push(ch);
@@ -157,15 +150,17 @@ fn scrub_azure_api_keys(input: &str) -> String {
 
 /// Scrub and bound an upstream error message.
 pub(crate) fn scrub_error_message(raw: &str) -> String {
-    scrub::scrub_error_message(&scrub_azure_api_keys(raw))
+    oms_provider_support::scrub_error_message(&scrub_azure_api_keys(raw))
 }
 
 /// Scrub and bound a short upstream value (error code, tool name or native ID) for error text.
 pub(crate) fn scrub_error_label(raw: &str) -> String {
-    scrub::scrub_error_label(&scrub_azure_api_keys(raw))
+    oms_provider_support::scrub_error_label(&scrub_azure_api_keys(raw))
 }
 
 /// Scrub and bound an error body that carried no usable error message.
-pub(crate) fn scrub_raw_body_excerpt(body: &[u8]) -> String {
-    scrub::scrub_raw_body_excerpt(scrub_azure_api_keys(&String::from_utf8_lossy(body)).as_bytes())
+fn scrub_raw_body_excerpt(body: &[u8]) -> String {
+    oms_provider_support::scrub_raw_body_excerpt(
+        scrub_azure_api_keys(&String::from_utf8_lossy(body)).as_bytes(),
+    )
 }

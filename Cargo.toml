@@ -9,13 +9,14 @@ description = "Azure OpenAI Responses API provider for OMS"
 
 [dependencies]
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
+oms-provider-support = { path = "../oms-contracts/crates/oms-provider-support" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
 async-trait = "0.1"
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["sync"] }
 url = "2"
 
 [dev-dependencies]
@@ -29,7 +30,6 @@ tokio = { version = "1", features = [
     "sync",
     "time",
 ] }
-toml = "0.8"
 
 [lints.rust]
 unreachable_pub = "warn"

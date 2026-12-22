@@ -10,13 +10,19 @@ use oms_contracts::{
     ProviderFinishReason, ProviderItemId, ProviderTurnResult, ReplayAttachment,
     ReplayCompatibilityKey, ReplayMode, TokenUsage, ToolCallSpec, TurnId,
 };
+pub use oms_provider_support::is_sse_response;
+use oms_provider_support::{
+    NativeCall, NativeCallIdFault, SseDecoder, SseUtf8Error, check_native_call_ids,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::{
     config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID},
-    error::{AzureError, MalformedCorrelationKind, scrub_error_label, scrub_error_message},
+    error::{
+        AzureError, ERROR_FORMAT, MalformedCorrelationKind, scrub_error_label, scrub_error_message,
+    },
 };
 
 /// Contextual metadata needed to mint durable [`ReplayAttachment`]s and ephemeral
@@ -50,25 +56,6 @@ pub struct AzureReplayPayload {
     pub covered_entries: Vec<u64>,
     pub encoding_rev: String,
     pub correlations: Vec<AzureCallCorrelation>,
-}
-
-/// Determine whether an HTTP response should be parsed as Server-Sent Events (SSE)
-/// versus non-streaming JSON fallback.
-pub fn is_sse_response(headers: &BTreeMap<String, String>, body: &[u8]) -> bool {
-    for (name, value) in headers {
-        if name.eq_ignore_ascii_case("content-type") {
-            let lower = value.to_ascii_lowercase();
-            if lower.contains("text/event-stream") {
-                return true;
-            }
-            if lower.contains("application/json") {
-                return false;
-            }
-        }
-    }
-    let rest = body.trim_ascii_start();
-    !rest.starts_with(b"{")
-        && (rest.starts_with(b"event:") || rest.starts_with(b"data:") || rest.starts_with(b":"))
 }
 
 #[derive(Debug, Clone)]
@@ -133,14 +120,12 @@ impl StreamAccumulator {
 
 /// Incremental, byte-buffered SSE parser for Azure `OpenAI` Responses streams.
 ///
-/// Buffers raw network bytes up to ASCII newline (`\n`) boundaries before decoding UTF-8,
+/// Buffers raw network bytes up to the end of each line before decoding UTF-8,
 /// guaranteeing that multi-byte UTF-8 characters (CJK, emoji, accented glyphs) split
 /// arbitrarily across TCP or HTTP chunk boundaries decode 100% losslessly.
 #[derive(Debug, Default)]
 pub struct AzureSseParser {
-    pending_line_bytes: Vec<u8>,
-    current_event: Option<String>,
-    current_data_lines: Vec<String>,
+    decoder: SseDecoder,
     acc: StreamAccumulator,
     done: bool,
 }
@@ -165,33 +150,21 @@ impl AzureSseParser {
             return Ok(self.done);
         }
 
-        self.pending_line_bytes.extend_from_slice(chunk);
-
-        let mut cursor = 0usize;
-        while let Some(pending) = self.pending_line_bytes.get(cursor..) {
-            let Some(rel_nl) = pending.iter().position(|&byte| byte == b'\n') else {
-                break;
-            };
-            let nl_idx = cursor + rel_nl;
-            let (mut line_bytes, _) = pending.split_at(rel_nl);
-            if let Some(stripped) = line_bytes.strip_suffix(b"\r") {
-                line_bytes = stripped;
-            }
-            let line = std::str::from_utf8(line_bytes)
-                .map_err(|err| {
-                    AzureError::MalformedResponse(format!("SSE line is not valid UTF-8: {err}"))
-                })?
-                .to_owned();
-            cursor = nl_idx + 1;
-
-            if self.process_line(&line, ctx, id_alloc, event_tx).await? {
+        self.decoder.push(chunk);
+        while let Some(frame) = self.decoder.next_frame().map_err(sse_utf8_error)? {
+            if process_sse_frame(
+                frame.event.as_deref(),
+                &frame.data,
+                &mut self.acc,
+                ctx,
+                id_alloc,
+                event_tx,
+            )
+            .await?
+            {
                 self.done = true;
                 break;
             }
-        }
-
-        if cursor > 0 {
-            self.pending_line_bytes.drain(..cursor);
         }
         Ok(self.done)
     }
@@ -204,29 +177,18 @@ impl AzureSseParser {
         id_alloc: &LogicalCallIdAllocator,
         event_tx: &mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, AzureError> {
-        if !self.done && !self.pending_line_bytes.is_empty() {
-            let mut tail = std::mem::take(&mut self.pending_line_bytes);
-            if tail.ends_with(b"\r") {
-                tail.pop();
+        if !self.done {
+            if let Some(frame) = self.decoder.finish().map_err(sse_utf8_error)? {
+                process_sse_frame(
+                    frame.event.as_deref(),
+                    &frame.data,
+                    &mut self.acc,
+                    ctx,
+                    id_alloc,
+                    event_tx,
+                )
+                .await?;
             }
-            let line = std::str::from_utf8(&tail).map_err(|err| {
-                AzureError::MalformedResponse(format!(
-                    "trailing SSE line is not valid UTF-8: {err}"
-                ))
-            })?;
-            let _ = self.process_line(line, ctx, id_alloc, event_tx).await?;
-        }
-
-        if !self.done && (!self.current_data_lines.is_empty() || self.current_event.is_some()) {
-            let _ = process_sse_frame(
-                self.current_event.take(),
-                std::mem::take(&mut self.current_data_lines),
-                &mut self.acc,
-                ctx,
-                id_alloc,
-                event_tx,
-            )
-            .await?;
         }
 
         if !self.acc.seen_any_event {
@@ -237,51 +199,14 @@ impl AzureSseParser {
 
         finalize_turn(self.acc, ctx, event_tx).await
     }
+}
 
-    async fn process_line(
-        &mut self,
-        line: &str,
-        ctx: &ParseContext,
-        id_alloc: &LogicalCallIdAllocator,
-        event_tx: &mpsc::Sender<ProviderEvent>,
-    ) -> Result<bool, AzureError> {
-        if line.is_empty() {
-            if !self.current_data_lines.is_empty() || self.current_event.is_some() {
-                return process_sse_frame(
-                    self.current_event.take(),
-                    std::mem::take(&mut self.current_data_lines),
-                    &mut self.acc,
-                    ctx,
-                    id_alloc,
-                    event_tx,
-                )
-                .await;
-            }
-            return Ok(false);
-        }
-
-        if line.starts_with(':') {
-            return Ok(false);
-        }
-
-        // Handle bare CR-separated lines if a non-standard server uses CR without LF.
-        if line.contains('\r') {
-            for subline in line.split('\r') {
-                if Box::pin(self.process_line(subline, ctx, id_alloc, event_tx)).await? {
-                    return Ok(true);
-                }
-            }
-            return Ok(false);
-        }
-
-        if let Some(rest) = line.strip_prefix("event:") {
-            self.current_event = Some(rest.strip_prefix(' ').unwrap_or(rest).trim().to_owned());
-        } else if let Some(rest) = line.strip_prefix("data:") {
-            self.current_data_lines
-                .push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
-        }
-        Ok(false)
-    }
+fn sse_utf8_error(error: SseUtf8Error) -> AzureError {
+    let prefix = if error.in_last_line { "trailing " } else { "" };
+    AzureError::MalformedResponse(format!(
+        "{prefix}SSE line is not valid UTF-8: {}",
+        error.line_error
+    ))
 }
 
 /// Parse an Azure `OpenAI` Responses Server-Sent Events (`text/event-stream`) stream from
@@ -334,18 +259,14 @@ fn parse_output_index(payload: &Value) -> Result<Option<usize>, AzureError> {
 }
 
 async fn process_sse_frame(
-    sse_event_name: Option<String>,
-    data_lines: Vec<String>,
+    sse_event_name: Option<&str>,
+    data: &str,
     acc: &mut StreamAccumulator,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<bool, AzureError> {
-    if data_lines.is_empty() {
-        return Ok(false);
-    }
-    let raw_data = data_lines.join("\n");
-    let trimmed = raw_data.trim();
+    let trimmed = data.trim();
     if trimmed.is_empty() {
         return Ok(false);
     }
@@ -360,11 +281,10 @@ async fn process_sse_frame(
     let event_type = payload
         .get("type")
         .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
         .or(sse_event_name)
         .unwrap_or_default();
 
-    match event_type.as_str() {
+    match event_type {
         "response.created" | "response.in_progress" => {
             if let Some(id) = payload
                 .pointer("/response/id")
@@ -579,13 +499,13 @@ async fn process_sse_frame(
             let err_obj = payload
                 .pointer("/response/error")
                 .or_else(|| payload.get("error"));
-            let (code, message) = extract_error_fields(err_obj, "Azure OpenAI response failed");
+            let (code, message) = ERROR_FORMAT.read_error(err_obj, "Azure OpenAI response failed");
             return Err(AzureError::ProviderResponseFailed { code, message });
         }
 
         "error" => {
             let err_obj = payload.get("error").unwrap_or(&payload);
-            let (code, message) = extract_error_fields(Some(err_obj), "Azure OpenAI SSE error");
+            let (code, message) = ERROR_FORMAT.read_error(Some(err_obj), "Azure OpenAI SSE error");
             return Err(AzureError::ProviderResponseFailed { code, message });
         }
 
@@ -615,7 +535,8 @@ pub async fn parse_responses_body(
 
     if payload.get("error").is_some_and(|error| !error.is_null()) && payload.get("output").is_none()
     {
-        let (code, message) = extract_error_fields(payload.get("error"), "Azure OpenAI API error");
+        let (code, message) =
+            ERROR_FORMAT.read_error(payload.get("error"), "Azure OpenAI API error");
         return Err(AzureError::ProviderResponseFailed { code, message });
     }
 
@@ -648,8 +569,8 @@ async fn ingest_response_object(
     if let Some(status) = response.get("status").and_then(Value::as_str) {
         acc.status = Some(status.to_owned());
         if status == "failed" {
-            let (code, message) =
-                extract_error_fields(response.get("error"), "Azure OpenAI response status failed");
+            let (code, message) = ERROR_FORMAT
+                .read_error(response.get("error"), "Azure OpenAI response status failed");
             return Err(AzureError::ProviderResponseFailed { code, message });
         }
     }
@@ -1242,71 +1163,53 @@ async fn finalize_turn(
 }
 
 fn validate_host_call_batch(items: &BTreeMap<usize, OutputItemState>) -> Result<(), AzureError> {
-    let mut call_ids_order: Vec<String> = Vec::new();
-    let mut logical_ids_by_native: HashMap<String, Vec<LogicalCallId>> = HashMap::new();
-
-    for item in items.values() {
-        let OutputItemState::FunctionCall(fc) = item else {
-            continue;
-        };
-
-        let trimmed_opt = fc
-            .raw_call_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty());
-
-        let Some(native_id) = trimmed_opt else {
-            return Err(malformed_correlation(
-                MalformedCorrelationKind::MissingOrEmptyCallId,
-                vec![fc.logical_call_id],
-                None,
-                &format!(
-                    "host-owned function_call `{}` assigned {} has missing or empty native call_id; batch rejected before execution",
-                    fc.tool_name, fc.logical_call_id
-                ),
-            ));
-        };
-
-        if let Err(err) = ProviderCallId::new(native_id) {
-            return Err(malformed_correlation(
-                MalformedCorrelationKind::MissingOrEmptyCallId,
-                vec![fc.logical_call_id],
-                Some(native_id),
-                &format!(
-                    "host-owned function_call `{}` assigned {} has invalid native call_id: {err}",
-                    fc.tool_name, fc.logical_call_id
-                ),
-            ));
+    let native_calls = items.values().filter_map(|item| match item {
+        OutputItemState::FunctionCall(fc) => Some(NativeCall {
+            logical_call_id: fc.logical_call_id,
+            native_call_id: fc.raw_call_id.as_deref(),
+            tool_name: &fc.tool_name,
+        }),
+        _ => None,
+    });
+    check_native_call_ids(native_calls).map_err(|fault| match fault {
+        NativeCallIdFault::MissingOrEmpty { call } => malformed_correlation(
+            MalformedCorrelationKind::MissingOrEmptyCallId,
+            vec![call.logical_call_id],
+            None,
+            &format!(
+                "host-owned function_call `{}` assigned {} has missing or empty native call_id; batch rejected before execution",
+                call.tool_name, call.logical_call_id
+            ),
+        ),
+        NativeCallIdFault::Invalid {
+            call,
+            native_call_id,
+            error,
+        } => malformed_correlation(
+            MalformedCorrelationKind::MissingOrEmptyCallId,
+            vec![call.logical_call_id],
+            Some(native_call_id),
+            &format!(
+                "host-owned function_call `{}` assigned {} has invalid native call_id: {error}",
+                call.tool_name, call.logical_call_id
+            ),
+        ),
+        NativeCallIdFault::Duplicate {
+            native_call_id,
+            logical_call_ids,
+        } => {
+            let detail = format!(
+                "duplicate native call_id `{native_call_id}` across {} host-owned function calls ({logical_call_ids:?}); batch rejected before execution",
+                logical_call_ids.len()
+            );
+            malformed_correlation(
+                MalformedCorrelationKind::DuplicateCallId,
+                logical_call_ids,
+                Some(native_call_id),
+                &detail,
+            )
         }
-
-        let entry = logical_ids_by_native
-            .entry(native_id.to_owned())
-            .or_insert_with(|| {
-                call_ids_order.push(native_id.to_owned());
-                Vec::new()
-            });
-        entry.push(fc.logical_call_id);
-    }
-
-    for native_id in call_ids_order {
-        if let Some(logical_ids) = logical_ids_by_native.get(&native_id) {
-            if logical_ids.len() > 1 {
-                return Err(malformed_correlation(
-                    MalformedCorrelationKind::DuplicateCallId,
-                    logical_ids.clone(),
-                    Some(&native_id),
-                    &format!(
-                        "duplicate native call_id `{native_id}` across {} host-owned function calls ({:?}); batch rejected before execution",
-                        logical_ids.len(),
-                        logical_ids
-                    ),
-                ));
-            }
-        }
-    }
-
-    Ok(())
+    })
 }
 
 /// Build deterministic durable [`ReplayAttachment`]s (`AppendDelta` and, when tool calls
@@ -1491,22 +1394,6 @@ fn parse_token_usage(val: &Value) -> Option<TokenUsage> {
         cached_input_tokens,
         reasoning_tokens,
     })
-}
-
-fn extract_error_fields(err_val: Option<&Value>, default_msg: &str) -> (Option<String>, String) {
-    let Some(val) = err_val else {
-        return (None, default_msg.to_owned());
-    };
-    let code = val
-        .get("code")
-        .and_then(Value::as_str)
-        .map(scrub_error_label);
-    let message = val
-        .get("message")
-        .and_then(Value::as_str)
-        .filter(|text| !text.trim().is_empty())
-        .map_or_else(|| default_msg.to_owned(), scrub_error_message);
-    (code, message)
 }
 
 async fn ensure_acknowledged(
