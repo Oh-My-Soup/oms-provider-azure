@@ -217,6 +217,7 @@ async fn process_sse_frame(
         return Ok(false);
     }
     if trimmed == "[DONE]" {
+        acc.lacks_final_response = true;
         return Ok(true);
     }
 
@@ -377,8 +378,8 @@ async fn process_sse_frame(
 
         "response.output_item.added" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
-            let output_index =
-                parse_output_index(&payload)?.map_or_else(|| acc.next_free_index(), Ok)?;
+            let item_id = payload.pointer("/item/id").and_then(Value::as_str);
+            let output_index = acc.resolve_index(parse_output_index(&payload)?, item_id)?;
             if let Some(item) = payload.get("item") {
                 ingest_output_item(acc, output_index, item, id_alloc, false)?;
             }
@@ -390,21 +391,18 @@ async fn process_sse_frame(
             let output_index = parse_output_index(&payload)?;
             let item_id = payload.get("item_id").and_then(Value::as_str);
 
-            if let Some(idx) = acc.resolve_index(output_index, item_id) {
-                if let Some(OutputItemState::FunctionCall(fc)) = acc.items.get_mut(&idx) {
-                    fc.arguments_buf.push_str(delta);
-                    let logical_id = fc.logical_call_id;
-                    if !delta.is_empty() {
-                        send_event(
-                            event_tx,
-                            ProviderEvent::ToolCallArgumentsDelta {
-                                logical_call_id: logical_id,
-                                delta_json: delta.to_owned(),
-                            },
-                        )
-                        .await?;
-                    }
-                }
+            let call = acc.pending_call(output_index, item_id, id_alloc)?;
+            call.arguments_buf.push_str(delta);
+            let logical_call_id = call.logical_call_id;
+            if !delta.is_empty() {
+                send_event(
+                    event_tx,
+                    ProviderEvent::ToolCallArgumentsDelta {
+                        logical_call_id,
+                        delta_json: delta.to_owned(),
+                    },
+                )
+                .await?;
             }
         }
 
@@ -418,24 +416,21 @@ async fn process_sse_frame(
                 .filter(|args| !args.is_empty());
             let done_name = payload.get("name").and_then(Value::as_str);
 
-            if let Some(idx) = acc.resolve_index(output_index, item_id) {
-                if let Some(OutputItemState::FunctionCall(fc)) = acc.items.get_mut(&idx) {
-                    if let Some(args) = done_args {
-                        fc.final_arguments = Some(args.to_owned());
-                    }
-                    if let Some(name) = done_name {
-                        if fc.tool_name.is_empty() {
-                            name.clone_into(&mut fc.tool_name);
-                        }
-                    }
+            let call = acc.pending_call(output_index, item_id, id_alloc)?;
+            if let Some(args) = done_args {
+                call.final_arguments = Some(args.to_owned());
+            }
+            if let Some(name) = done_name {
+                if call.tool_name.is_empty() {
+                    name.clone_into(&mut call.tool_name);
                 }
             }
         }
 
         "response.output_item.done" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
-            let output_index =
-                parse_output_index(&payload)?.map_or_else(|| acc.next_free_index(), Ok)?;
+            let item_id = payload.pointer("/item/id").and_then(Value::as_str);
+            let output_index = acc.resolve_index(parse_output_index(&payload)?, item_id)?;
             if let Some(item) = payload.get("item") {
                 ingest_output_item(acc, output_index, item, id_alloc, true)?;
                 if let Some(item_json) = reasoning_item(item).and_then(|_| frame_item(trimmed)) {
