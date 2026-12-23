@@ -75,6 +75,8 @@ pub(super) struct StreamAccumulator {
     pub(super) had_refusal: bool,
     pub(super) refusal_emitted: bool,
     pub(super) seen_any_event: bool,
+    /// The stream ended with `[DONE]`, without an event that has the complete response.
+    pub(super) lacks_final_response: bool,
     /// The server did not store the response, so no request can continue it.
     pub(super) is_unstored: bool,
 }
@@ -88,15 +90,52 @@ impl StreamAccumulator {
         })
     }
 
+    /// Index of the item that an event names, or the next free one for an unknown item.
     pub(super) fn resolve_index(
         &self,
         output_index: Option<usize>,
         item_id: Option<&str>,
-    ) -> Option<usize> {
-        if let Some(idx) = output_index {
-            return Some(idx);
-        }
-        item_id.and_then(|id| self.item_id_to_index.get(id).copied())
+    ) -> Result<usize, AzureError> {
+        output_index
+            .or_else(|| {
+                let id = item_id.filter(|id| !id.is_empty())?;
+                self.item_id_to_index.get(id).copied()
+            })
+            .map_or_else(|| self.next_free_index(), Ok)
+    }
+
+    /// The call that an argument event names. Its arguments can arrive before the event that
+    /// announces it, so an unknown call is created here.
+    pub(super) fn pending_call(
+        &mut self,
+        output_index: Option<usize>,
+        item_id: Option<&str>,
+        id_alloc: &LogicalCallIdAllocator,
+    ) -> Result<&mut PendingFunctionCall, AzureError> {
+        let idx = self.resolve_index(output_index, item_id)?;
+        let item = match self.items.entry(idx) {
+            std::collections::btree_map::Entry::Occupied(occ) => occ.into_mut(),
+            std::collections::btree_map::Entry::Vacant(vac) => {
+                let logical_call_id = id_alloc.allocate()?;
+                if let Some(id) = item_id.filter(|id| !id.is_empty()) {
+                    self.item_id_to_index.insert(id.to_owned(), idx);
+                }
+                vac.insert(OutputItemState::FunctionCall(PendingFunctionCall {
+                    logical_call_id,
+                    raw_call_id: None,
+                    raw_item_id: item_id.map(ToOwned::to_owned),
+                    tool_name: String::new(),
+                    arguments_buf: String::new(),
+                    final_arguments: None,
+                }))
+            }
+        };
+        let OutputItemState::FunctionCall(call) = item else {
+            return Err(AzureError::MalformedResponse(format!(
+                "function call arguments arrived for output item {idx}, which is not a function call"
+            )));
+        };
+        Ok(call)
     }
 
     /// Keep the exact text of a complete reasoning item with encrypted content.

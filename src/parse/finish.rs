@@ -110,8 +110,15 @@ pub(super) async fn finalize_turn(
     // RFC-0001 B4 / Scenario 2: Validate native `call_id` correlation across the ENTIRE
     // host-owned batch BEFORE emitting ANY `ToolCallProposed` or `Completed` event.
     validate_host_call_batch(&acc.items)?;
-    if acc.status.as_deref() == Some("incomplete") || acc.incomplete_reason.is_some() {
-        if let Some(OutputItemState::FunctionCall(fc)) = acc.items.values().next_back() {
+    // The token limit can only cut off the last item. Without the final response, any call can
+    // lack its arguments.
+    let unconfirmed_items = if acc.lacks_final_response {
+        acc.items.len()
+    } else {
+        usize::from(acc.status.as_deref() == Some("incomplete") || acc.incomplete_reason.is_some())
+    };
+    for item in acc.items.values().rev().take(unconfirmed_items) {
+        if let OutputItemState::FunctionCall(fc) = item {
             reject_cut_off_call(&fc.tool_name, fc.arguments())?;
         }
     }
@@ -294,8 +301,8 @@ pub(super) async fn finalize_turn(
     Ok(result)
 }
 
-/// Refuse a reply that the token limit ended inside the arguments of its last call, so that the
-/// call never runs with a part of them.
+/// Refuse a reply that ended inside the arguments of a call, so that the call never runs with a
+/// part of them.
 ///
 /// Arguments are a JSON object, so a part of them is empty or not valid JSON.
 fn reject_cut_off_call(tool_name: &str, arguments: &str) -> Result<(), AzureError> {
@@ -303,7 +310,7 @@ fn reject_cut_off_call(tool_name: &str, arguments: &str) -> Result<(), AzureErro
         return Ok(());
     }
     Err(AzureError::MalformedResponse(format!(
-        "the token limit ended the reply inside the arguments of tool call `{}`, so no call was run",
+        "the reply ended inside the arguments of tool call `{}`, so no call was run",
         scrub_error_label(tool_name)
     )))
 }
