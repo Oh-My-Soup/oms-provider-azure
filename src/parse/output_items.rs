@@ -1,7 +1,7 @@
 //! Output items of a response: the state collected from stream events and from the complete
 //! response object.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use oms_contracts::{LogicalCallId, ProviderEvent, TokenUsage};
 use serde_json::Value;
@@ -58,6 +58,50 @@ impl PendingFunctionCall {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StreamedTextKind {
+    Text,
+    Reasoning,
+}
+
+#[derive(Debug, Default)]
+struct OpenItems {
+    /// Indices of open items of one kind.
+    all: BTreeSet<usize>,
+    /// Subset of `all` that do not have an `item_id` yet.
+    without_id: BTreeSet<usize>,
+}
+
+impl OpenItems {
+    fn open_new(&mut self, index: usize, has_id: bool) {
+        self.all.insert(index);
+        if !has_id {
+            self.without_id.insert(index);
+        }
+    }
+
+    fn mark_identified(&mut self, index: usize) {
+        self.without_id.remove(&index);
+    }
+
+    fn mark_closed(&mut self, index: usize) {
+        self.all.remove(&index);
+        self.without_id.remove(&index);
+    }
+
+    fn last_open(&self) -> Option<usize> {
+        self.all.last().copied()
+    }
+
+    fn last_open_without_id(&self) -> Option<usize> {
+        self.without_id.last().copied()
+    }
+}
+
+fn non_empty_id(item_id: Option<&str>) -> Option<&str> {
+    item_id.map(str::trim).filter(|id| !id.is_empty())
+}
+
 #[derive(Debug, Default)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -71,6 +115,8 @@ pub(super) struct StreamAccumulator {
     pub(super) usage: Option<TokenUsage>,
     pub(super) items: BTreeMap<usize, OutputItemState>,
     pub(super) item_id_to_index: HashMap<String, usize>,
+    open_text: OpenItems,
+    open_reasoning: OpenItems,
     pub(super) refusal_buf: String,
     pub(super) had_refusal: bool,
     pub(super) refusal_emitted: bool,
@@ -98,10 +144,223 @@ impl StreamAccumulator {
     ) -> Result<usize, AzureError> {
         output_index
             .or_else(|| {
-                let id = item_id.filter(|id| !id.is_empty())?;
+                let id = non_empty_id(item_id)?;
                 self.item_id_to_index.get(id).copied()
             })
             .map_or_else(|| self.next_free_index(), Ok)
+    }
+
+    /// Index of the text or reasoning item that a streamed event belongs to.
+    ///
+    /// Resolves explicit `output_index` first, then known `item_id`, then the latest open item of
+    /// the same kind (without an ID when an unknown `item_id` is supplied, or any open item when
+    /// neither `output_index` nor `item_id` is supplied), allocating a free index only when no
+    /// matching item exists.
+    pub(super) fn resolve_streamed_item_index(
+        &self,
+        kind: StreamedTextKind,
+        output_index: Option<usize>,
+        item_id: Option<&str>,
+    ) -> Result<usize, AzureError> {
+        if let Some(idx) = output_index {
+            return Ok(idx);
+        }
+        let open = match kind {
+            StreamedTextKind::Text => &self.open_text,
+            StreamedTextKind::Reasoning => &self.open_reasoning,
+        };
+        if let Some(id) = non_empty_id(item_id) {
+            if let Some(&idx) = self.item_id_to_index.get(id) {
+                return Ok(idx);
+            }
+            if let Some(idx) = open.last_open_without_id() {
+                return Ok(idx);
+            }
+            return self.next_free_index();
+        }
+        open.last_open().map_or_else(|| self.next_free_index(), Ok)
+    }
+
+    fn bind_item_id(&mut self, item_id: Option<&str>, index: usize) {
+        if let Some(id) = non_empty_id(item_id) {
+            let mapped = *self.item_id_to_index.entry(id.to_owned()).or_insert(index);
+            if mapped == index {
+                self.open_text.mark_identified(index);
+                self.open_reasoning.mark_identified(index);
+            }
+        }
+    }
+
+    fn set_item_id(&mut self, item_id: Option<&str>, index: usize) {
+        if let Some(id) = non_empty_id(item_id) {
+            self.item_id_to_index.insert(id.to_owned(), index);
+            self.open_text.mark_identified(index);
+            self.open_reasoning.mark_identified(index);
+        }
+    }
+
+    /// Append streamed assistant text to the matching text item, creating one when needed.
+    /// Returns `true` when the text was applied to a text item.
+    pub(super) fn push_text_delta(
+        &mut self,
+        output_index: Option<usize>,
+        item_id: Option<&str>,
+        delta: &str,
+    ) -> Result<bool, AzureError> {
+        let item_id = non_empty_id(item_id);
+        if delta.is_empty() && output_index.is_none() && item_id.is_none() {
+            return Ok(false);
+        }
+        let idx =
+            self.resolve_streamed_item_index(StreamedTextKind::Text, output_index, item_id)?;
+        let matched = match self.items.entry(idx) {
+            std::collections::btree_map::Entry::Occupied(mut occ) => {
+                if let OutputItemState::Text { text } = occ.get_mut() {
+                    text.push_str(delta);
+                    true
+                } else {
+                    false
+                }
+            }
+            std::collections::btree_map::Entry::Vacant(vac) => {
+                vac.insert(OutputItemState::Text {
+                    text: delta.to_owned(),
+                });
+                self.open_text.open_new(idx, item_id.is_some());
+                true
+            }
+        };
+        if matched {
+            self.bind_item_id(item_id, idx);
+        }
+        Ok(matched)
+    }
+
+    /// Fill in final assistant text when deltas were absent or empty.
+    pub(super) fn finish_text(
+        &mut self,
+        output_index: Option<usize>,
+        item_id: Option<&str>,
+        full_text: &str,
+    ) -> Result<(), AzureError> {
+        let item_id = non_empty_id(item_id);
+        if full_text.is_empty() {
+            if let Some(idx) = output_index {
+                if matches!(self.items.get(&idx), Some(OutputItemState::Text { .. })) {
+                    self.bind_item_id(item_id, idx);
+                }
+            }
+            return Ok(());
+        }
+        let idx =
+            self.resolve_streamed_item_index(StreamedTextKind::Text, output_index, item_id)?;
+        let matched = match self.items.entry(idx) {
+            std::collections::btree_map::Entry::Occupied(mut occ) => {
+                if let OutputItemState::Text { text } = occ.get_mut() {
+                    if text.is_empty() {
+                        full_text.clone_into(text);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            std::collections::btree_map::Entry::Vacant(vac) => {
+                vac.insert(OutputItemState::Text {
+                    text: full_text.to_owned(),
+                });
+                self.open_text.open_new(idx, item_id.is_some());
+                true
+            }
+        };
+        if matched {
+            self.bind_item_id(item_id, idx);
+        }
+        Ok(())
+    }
+
+    /// Append streamed reasoning text to the matching reasoning item, creating one when needed.
+    /// Returns `true` when the text was applied to a reasoning item.
+    pub(super) fn push_reasoning_delta(
+        &mut self,
+        output_index: Option<usize>,
+        item_id: Option<&str>,
+        delta: &str,
+    ) -> Result<bool, AzureError> {
+        let item_id = non_empty_id(item_id);
+        let idx =
+            self.resolve_streamed_item_index(StreamedTextKind::Reasoning, output_index, item_id)?;
+        let matched = match self.items.entry(idx) {
+            std::collections::btree_map::Entry::Occupied(mut occ) => {
+                if let OutputItemState::Reasoning { text, .. } = occ.get_mut() {
+                    text.push_str(delta);
+                    true
+                } else {
+                    false
+                }
+            }
+            std::collections::btree_map::Entry::Vacant(vac) => {
+                vac.insert(OutputItemState::Reasoning {
+                    text: delta.to_owned(),
+                    signature: None,
+                    signed_item: None,
+                });
+                self.open_reasoning.open_new(idx, item_id.is_some());
+                true
+            }
+        };
+        if matched {
+            self.bind_item_id(item_id, idx);
+        }
+        Ok(matched)
+    }
+
+    /// Fill in final reasoning text when deltas were absent or empty.
+    pub(super) fn finish_reasoning(
+        &mut self,
+        output_index: Option<usize>,
+        item_id: Option<&str>,
+        full_text: &str,
+    ) -> Result<(), AzureError> {
+        let item_id = non_empty_id(item_id);
+        if full_text.is_empty() {
+            if let Some(idx) = output_index {
+                if matches!(
+                    self.items.get(&idx),
+                    Some(OutputItemState::Reasoning { .. })
+                ) {
+                    self.bind_item_id(item_id, idx);
+                }
+            }
+            return Ok(());
+        }
+        let idx =
+            self.resolve_streamed_item_index(StreamedTextKind::Reasoning, output_index, item_id)?;
+        let matched = match self.items.entry(idx) {
+            std::collections::btree_map::Entry::Occupied(mut occ) => {
+                if let OutputItemState::Reasoning { text, .. } = occ.get_mut() {
+                    if text.is_empty() {
+                        full_text.clone_into(text);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            std::collections::btree_map::Entry::Vacant(vac) => {
+                vac.insert(OutputItemState::Reasoning {
+                    text: full_text.to_owned(),
+                    signature: None,
+                    signed_item: None,
+                });
+                self.open_reasoning.open_new(idx, item_id.is_some());
+                true
+            }
+        };
+        if matched {
+            self.bind_item_id(item_id, idx);
+        }
+        Ok(())
     }
 
     /// The call that an argument event names. Its arguments can arrive before the event that
@@ -117,7 +376,7 @@ impl StreamAccumulator {
             std::collections::btree_map::Entry::Occupied(occ) => occ.into_mut(),
             std::collections::btree_map::Entry::Vacant(vac) => {
                 let logical_call_id = id_alloc.allocate()?;
-                if let Some(id) = item_id.filter(|id| !id.is_empty()) {
+                if let Some(id) = non_empty_id(item_id) {
                     self.item_id_to_index.insert(id.to_owned(), idx);
                 }
                 vac.insert(OutputItemState::FunctionCall(PendingFunctionCall {
@@ -313,14 +572,10 @@ pub(super) fn ingest_output_item(
         .get("id")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
-    if let Some(ref id_str) = raw_item_id {
-        if !id_str.is_empty() {
-            acc.item_id_to_index.insert(id_str.clone(), output_index);
-        }
-    }
 
     match item_type {
         "function_call" => {
+            acc.set_item_id(raw_item_id.as_deref(), output_index);
             let raw_call_id = item
                 .get("call_id")
                 .and_then(Value::as_str)
@@ -389,6 +644,8 @@ pub(super) fn ingest_output_item(
                 }
             } else {
                 let logical_call_id = id_alloc.allocate()?;
+                acc.open_text.mark_closed(output_index);
+                acc.open_reasoning.mark_closed(output_index);
                 acc.items.insert(
                     output_index,
                     OutputItemState::FunctionCall(PendingFunctionCall {
@@ -425,19 +682,33 @@ pub(super) fn ingest_output_item(
                     }
                 }
             }
-            match acc.items.entry(output_index) {
+            let has_id = non_empty_id(raw_item_id.as_deref()).is_some();
+            let matched = match acc.items.entry(output_index) {
                 std::collections::btree_map::Entry::Occupied(mut occ) => {
                     if let OutputItemState::Text { text } = occ.get_mut() {
                         if text.is_empty() && !extracted_text.is_empty() {
                             *text = extracted_text;
                         }
+                        if is_final {
+                            acc.open_text.mark_closed(output_index);
+                        }
+                        true
+                    } else {
+                        false
                     }
                 }
                 std::collections::btree_map::Entry::Vacant(vac) => {
                     vac.insert(OutputItemState::Text {
                         text: extracted_text,
                     });
+                    if !is_final {
+                        acc.open_text.open_new(output_index, has_id);
+                    }
+                    true
                 }
+            };
+            if matched {
+                acc.set_item_id(raw_item_id.as_deref(), output_index);
             }
         }
 
@@ -458,7 +729,8 @@ pub(super) fn ingest_output_item(
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
 
-            match acc.items.entry(output_index) {
+            let has_id = non_empty_id(raw_item_id.as_deref()).is_some();
+            let matched = match acc.items.entry(output_index) {
                 std::collections::btree_map::Entry::Occupied(mut occ) => {
                     if let OutputItemState::Reasoning {
                         text,
@@ -472,6 +744,12 @@ pub(super) fn ingest_output_item(
                         if existing_sig.is_none() {
                             *existing_sig = signature;
                         }
+                        if is_final {
+                            acc.open_reasoning.mark_closed(output_index);
+                        }
+                        true
+                    } else {
+                        false
                     }
                 }
                 std::collections::btree_map::Entry::Vacant(vac) => {
@@ -480,7 +758,14 @@ pub(super) fn ingest_output_item(
                         signature,
                         signed_item: None,
                     });
+                    if !is_final {
+                        acc.open_reasoning.open_new(output_index, has_id);
+                    }
+                    true
                 }
+            };
+            if matched {
+                acc.set_item_id(raw_item_id.as_deref(), output_index);
             }
         }
 
@@ -489,7 +774,7 @@ pub(super) fn ingest_output_item(
         | "code_interpreter_call"
         | "computer_call"
         | "image_generation_call" => {
-            match acc.items.entry(output_index) {
+            let matched = match acc.items.entry(output_index) {
                 std::collections::btree_map::Entry::Occupied(mut occ) => {
                     // The same item again, now with its id or its final fields.
                     if let OutputItemState::ProviderCall {
@@ -505,21 +790,30 @@ pub(super) fn ingest_output_item(
                                 .map(str::trim)
                                 .is_none_or(str::is_empty)
                             {
-                                *provider_item_id = raw_item_id;
+                                provider_item_id.clone_from(&raw_item_id);
                             }
                             *arguments_json = item.clone();
+                            true
+                        } else {
+                            false
                         }
+                    } else {
+                        false
                     }
                 }
                 std::collections::btree_map::Entry::Vacant(vac) => {
                     let logical_call_id = id_alloc.allocate()?;
                     vac.insert(OutputItemState::ProviderCall {
                         logical_call_id,
-                        provider_item_id: raw_item_id,
+                        provider_item_id: raw_item_id.clone(),
                         tool_name: item_type.to_owned(),
                         arguments_json: item.clone(),
                     });
+                    true
                 }
+            };
+            if matched {
+                acc.set_item_id(raw_item_id.as_deref(), output_index);
             }
         }
 

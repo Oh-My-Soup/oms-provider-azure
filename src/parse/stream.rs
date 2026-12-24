@@ -9,7 +9,7 @@ use super::{
     ParseContext,
     finish::finalize_turn,
     output_items::{
-        OutputItemState, StreamAccumulator, ingest_output_item, ingest_response_object,
+        StreamAccumulator, StreamedTextKind, ingest_output_item, ingest_response_object,
         reasoning_item,
     },
 };
@@ -246,25 +246,9 @@ async fn process_sse_frame(
         "response.output_text.delta" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
-            let output_index = parse_output_index(&payload)?.unwrap_or(0);
-            if let Some(item_id) = payload.get("item_id").and_then(Value::as_str) {
-                acc.item_id_to_index
-                    .entry(item_id.to_owned())
-                    .or_insert(output_index);
-            }
-            match acc.items.entry(output_index) {
-                std::collections::btree_map::Entry::Occupied(mut occ) => {
-                    if let OutputItemState::Text { text } = occ.get_mut() {
-                        text.push_str(delta);
-                    }
-                }
-                std::collections::btree_map::Entry::Vacant(vac) => {
-                    vac.insert(OutputItemState::Text {
-                        text: delta.to_owned(),
-                    });
-                }
-            }
-            if !delta.is_empty() {
+            let output_index = parse_output_index(&payload)?;
+            let item_id = payload.get("item_id").and_then(Value::as_str);
+            if acc.push_text_delta(output_index, item_id, delta)? && !delta.is_empty() {
                 send_event(
                     event_tx,
                     ProviderEvent::TextDelta {
@@ -278,21 +262,9 @@ async fn process_sse_frame(
         "response.output_text.done" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
             if let Some(full_text) = payload.get("text").and_then(Value::as_str) {
-                let output_index = parse_output_index(&payload)?.unwrap_or(0);
-                match acc.items.entry(output_index) {
-                    std::collections::btree_map::Entry::Occupied(mut occ) => {
-                        if let OutputItemState::Text { text } = occ.get_mut() {
-                            if text.is_empty() && !full_text.is_empty() {
-                                full_text.clone_into(text);
-                            }
-                        }
-                    }
-                    std::collections::btree_map::Entry::Vacant(vac) => {
-                        vac.insert(OutputItemState::Text {
-                            text: full_text.to_owned(),
-                        });
-                    }
-                }
+                let output_index = parse_output_index(&payload)?;
+                let item_id = payload.get("item_id").and_then(Value::as_str);
+                acc.finish_text(output_index, item_id, full_text)?;
             }
         }
 
@@ -300,53 +272,26 @@ async fn process_sse_frame(
             ensure_acknowledged(acc, ctx, event_tx).await?;
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             if !delta.is_empty() {
-                let output_index =
-                    parse_output_index(&payload)?.map_or_else(|| acc.next_free_index(), Ok)?;
-                match acc.items.entry(output_index) {
-                    std::collections::btree_map::Entry::Occupied(mut occ) => {
-                        if let OutputItemState::Reasoning { text, .. } = occ.get_mut() {
-                            text.push_str(delta);
-                        }
-                    }
-                    std::collections::btree_map::Entry::Vacant(vac) => {
-                        vac.insert(OutputItemState::Reasoning {
-                            text: delta.to_owned(),
-                            signature: None,
-                            signed_item: None,
-                        });
-                    }
+                let output_index = parse_output_index(&payload)?;
+                let item_id = payload.get("item_id").and_then(Value::as_str);
+                if acc.push_reasoning_delta(output_index, item_id, delta)? {
+                    send_event(
+                        event_tx,
+                        ProviderEvent::ReasoningDelta {
+                            delta: delta.to_owned(),
+                        },
+                    )
+                    .await?;
                 }
-                send_event(
-                    event_tx,
-                    ProviderEvent::ReasoningDelta {
-                        delta: delta.to_owned(),
-                    },
-                )
-                .await?;
             }
         }
 
-        "response.reasoning_summary_text.done" => {
+        "response.reasoning_summary_text.done" | "response.reasoning_text.done" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
             if let Some(full_text) = payload.get("text").and_then(Value::as_str) {
-                let output_index =
-                    parse_output_index(&payload)?.map_or_else(|| acc.next_free_index(), Ok)?;
-                match acc.items.entry(output_index) {
-                    std::collections::btree_map::Entry::Occupied(mut occ) => {
-                        if let OutputItemState::Reasoning { text, .. } = occ.get_mut() {
-                            if text.is_empty() && !full_text.is_empty() {
-                                full_text.clone_into(text);
-                            }
-                        }
-                    }
-                    std::collections::btree_map::Entry::Vacant(vac) => {
-                        vac.insert(OutputItemState::Reasoning {
-                            text: full_text.to_owned(),
-                            signature: None,
-                            signed_item: None,
-                        });
-                    }
-                }
+                let output_index = parse_output_index(&payload)?;
+                let item_id = payload.get("item_id").and_then(Value::as_str);
+                acc.finish_reasoning(output_index, item_id, full_text)?;
             }
         }
 
@@ -429,9 +374,22 @@ async fn process_sse_frame(
 
         "response.output_item.done" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
-            let item_id = payload.pointer("/item/id").and_then(Value::as_str);
-            let output_index = acc.resolve_index(parse_output_index(&payload)?, item_id)?;
             if let Some(item) = payload.get("item") {
+                let item_id = item.get("id").and_then(Value::as_str);
+                let explicit_index = parse_output_index(&payload)?;
+                let output_index = match item.get("type").and_then(Value::as_str) {
+                    Some("message") => acc.resolve_streamed_item_index(
+                        StreamedTextKind::Text,
+                        explicit_index,
+                        item_id,
+                    )?,
+                    Some("reasoning") => acc.resolve_streamed_item_index(
+                        StreamedTextKind::Reasoning,
+                        explicit_index,
+                        item_id,
+                    )?,
+                    _ => acc.resolve_index(explicit_index, item_id)?,
+                };
                 ingest_output_item(acc, output_index, item, id_alloc, true)?;
                 if let Some(item_json) = reasoning_item(item).and_then(|_| frame_item(trimmed)) {
                     acc.keep_signed_item(output_index, item_json);
@@ -503,10 +461,8 @@ async fn read_response_body(
         return Err(AzureError::ProviderResponseFailed { code, message });
     }
 
-    let mut acc = StreamAccumulator {
-        seen_any_event: true,
-        ..StreamAccumulator::default()
-    };
+    let mut acc = StreamAccumulator::default();
+    acc.seen_any_event = true;
 
     let json = std::str::from_utf8(json_bytes).unwrap_or_default();
     ingest_response_object(&mut acc, &payload, json, ctx, id_alloc, event_tx, true).await?;

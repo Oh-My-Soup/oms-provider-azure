@@ -1018,3 +1018,350 @@ async fn a_done_marker_without_the_final_response_runs_only_complete_calls() {
     let (result, _) = run_body(&[hello.as_str(), marker].concat()).await;
     assert_eq!(result.unwrap().assistant_content, [text("Hello")]);
 }
+
+#[tokio::test]
+async fn reasoning_events_without_output_index_stay_on_their_item_and_keep_following_text() {
+    let reasoning_added = frame(&json!({
+        "type": "response.output_item.added", "output_index": 0,
+        "item": {"type": "reasoning", "id": "rs_1", "summary": []}
+    }));
+    let message_added = frame(&json!({
+        "type": "response.output_item.added", "output_index": 1,
+        "item": {"type": "message", "id": "msg_1", "content": []}
+    }));
+    let text_delta = frame(&json!({
+        "type": "response.output_text.delta", "output_index": 1, "item_id": "msg_1",
+        "delta": "Final answer"
+    }));
+    let completed = frame(&json!({
+        "type": "response.completed",
+        "response": {
+            "id": "resp_1", "status": "completed",
+            "output": [
+                {"type": "reasoning", "id": "rs_1", "summary": [{"text": "Step 1. Step 2."}]},
+                {
+                    "type": "message", "id": "msg_1",
+                    "content": [{"type": "output_text", "text": "Final answer"}]
+                }
+            ]
+        }
+    }));
+
+    // Deltas and done for reasoning without `output_index` must resolve via `item_id` and not
+    // spill into `output_index: 1` where the assistant message belongs.
+    let body = [
+        reasoning_added.as_str(),
+        &frame(&json!({
+            "type": "response.reasoning_summary_text.delta", "item_id": "rs_1", "delta": "Step 1. "
+        })),
+        &frame(&json!({
+            "type": "response.reasoning_text.delta", "item_id": "rs_1", "delta": "Step 2."
+        })),
+        &frame(&json!({
+            "type": "response.reasoning_summary_text.done", "item_id": "rs_1",
+            "text": "Step 1. Step 2."
+        })),
+        &message_added,
+        &text_delta,
+        &completed,
+    ]
+    .concat();
+    let (result, events) = run_body(&body).await;
+    assert_eq!(
+        result.unwrap().assistant_content,
+        [
+            ContentBlock::Reasoning {
+                text: "Step 1. Step 2.".to_owned(),
+                signature: None,
+            },
+            text("Final answer"),
+        ]
+    );
+    assert!(events.contains(&ProviderEvent::ReasoningDelta {
+        delta: "Step 1. ".to_owned()
+    }));
+    assert!(events.contains(&ProviderEvent::TextDelta {
+        delta: "Final answer".to_owned()
+    }));
+
+    // `reasoning_summary_text.done` and `reasoning_text.done` without deltas or `output_index`
+    // also stay on the reasoning item instead of occupying the next item's index.
+    for done_event in [
+        "response.reasoning_summary_text.done",
+        "response.reasoning_text.done",
+    ] {
+        let done_only = [
+            reasoning_added.as_str(),
+            &frame(&json!({
+                "type": done_event, "item_id": "rs_1", "text": "Summary"
+            })),
+            &message_added,
+            &text_delta,
+            &completed,
+        ]
+        .concat();
+        let (result, _) = run_body(&done_only).await;
+        assert_eq!(
+            result.unwrap().assistant_content,
+            [
+                ContentBlock::Reasoning {
+                    text: "Summary".to_owned(),
+                    signature: None,
+                },
+                text("Final answer"),
+            ],
+            "{done_event}"
+        );
+    }
+
+    // Reasoning deltas without `output_item.added` or `output_index` still stay grouped by
+    // `item_id` and keep their signed item on `output_item.done`.
+    let reasoning_done =
+        format!("data: {{\"type\":\"response.output_item.done\",\"item\":{REASONING_ITEM}}}\n\n");
+    let no_added = [
+        frame(&json!({
+            "type": "response.reasoning_summary_text.delta", "item_id": "rs_1", "delta": "Pl"
+        })),
+        frame(&json!({
+            "type": "response.reasoning_summary_text.delta", "item_id": "rs_1", "delta": "an"
+        })),
+        reasoning_done,
+        message_added.clone(),
+        text_delta.clone(),
+        frame(&json!({"type": "response.completed", "response": {"id": "resp_1"}})),
+    ]
+    .concat();
+    let (result, _) = run_body(&no_added).await;
+    let result = result.unwrap();
+    assert_eq!(
+        result.assistant_content,
+        [
+            ContentBlock::Reasoning {
+                text: "Plan".to_owned(),
+                signature: Some("enc-A".to_owned()),
+            },
+            text("Final answer"),
+        ]
+    );
+    assert!(
+        result
+            .replay_attachments
+            .iter()
+            .any(|attachment| attachment.replay_mode == ReplayMode::SignedBlock)
+    );
+
+    // Events omitting both `output_index` and `item_id` fall back to the open item of their kind.
+    let anonymous = [
+        reasoning_added.as_str(),
+        &frame(&json!({"type": "response.reasoning_summary_text.delta", "delta": "Think "})),
+        &frame(&json!({"type": "response.reasoning_summary_text.delta", "delta": "more"})),
+        &frame(&json!({
+            "type": "response.output_item.done", "output_index": 0,
+            "item": {"type": "reasoning", "id": "rs_1", "summary": [{"text": "Think more"}]}
+        })),
+        &message_added,
+        &frame(&json!({"type": "response.output_text.delta", "delta": "Hello "})),
+        &frame(&json!({"type": "response.output_text.delta", "delta": "world"})),
+        &frame(&json!({"type": "response.completed", "response": {"id": "resp_1"}})),
+    ]
+    .concat();
+    let (result, _) = run_body(&anonymous).await;
+    assert_eq!(
+        result.unwrap().assistant_content,
+        [
+            ContentBlock::Reasoning {
+                text: "Think more".to_owned(),
+                signature: None,
+            },
+            text("Hello world"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn text_events_without_output_index_do_not_drop_text_after_earlier_items() {
+    let reasoning_added = frame(&json!({
+        "type": "response.output_item.added", "output_index": 0,
+        "item": {"type": "reasoning", "id": "rs_1", "summary": [{"text": "Plan"}]}
+    }));
+    let message_added = frame(&json!({
+        "type": "response.output_item.added", "output_index": 1,
+        "item": {"type": "message", "id": "msg_1", "content": []}
+    }));
+    let completed_minimal = frame(&json!({
+        "type": "response.completed", "response": {"id": "resp_1", "status": "completed"}
+    }));
+
+    // `output_text.delta` without `output_index` resolves `item_id` instead of defaulting to 0.
+    let delta_after_reasoning = [
+        reasoning_added.as_str(),
+        &message_added,
+        &frame(&json!({
+            "type": "response.output_text.delta", "item_id": "msg_1", "delta": "Hello "
+        })),
+        &frame(&json!({
+            "type": "response.output_text.delta", "item_id": "msg_1", "delta": "world"
+        })),
+        &completed_minimal,
+    ]
+    .concat();
+    let (result, _) = run_body(&delta_after_reasoning).await;
+    assert_eq!(
+        result.unwrap().assistant_content,
+        [
+            ContentBlock::Reasoning {
+                text: "Plan".to_owned(),
+                signature: None,
+            },
+            text("Hello world"),
+        ]
+    );
+
+    // `output_text.done` without `output_index` resolves `item_id` after a function call at 0.
+    let call_added = frame(&json!({
+        "type": "response.output_item.added", "output_index": 0,
+        "item": {
+            "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read_file",
+            "arguments": "{\"path\":\"a.rs\"}"
+        }
+    }));
+    let done_after_call = [
+        call_added.as_str(),
+        &message_added,
+        &frame(&json!({
+            "type": "response.output_text.done", "item_id": "msg_1", "text": "Done text"
+        })),
+        &completed_minimal,
+    ]
+    .concat();
+    let (result, _) = run_body(&done_after_call).await;
+    let result = result.unwrap();
+    assert_eq!(result.tool_calls.len(), 1);
+    assert_eq!(result.assistant_content.len(), 2);
+    assert_eq!(result.assistant_content[1], text("Done text"));
+
+    // `output_text.delta` / `output_text.done` without prior `output_item.added` or
+    // `output_index` allocates a fresh slot rather than colliding with reasoning at 0.
+    let delta_without_added = [
+        reasoning_added.as_str(),
+        &frame(&json!({
+            "type": "response.output_text.delta", "item_id": "msg_1", "delta": "Hello"
+        })),
+        &frame(&json!({
+            "type": "response.output_text.delta", "item_id": "msg_1", "delta": "!"
+        })),
+        &frame(&json!({
+            "type": "response.output_text.done", "item_id": "msg_1", "text": "Hello!"
+        })),
+        &frame(&json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_1", "status": "completed",
+                "output": [
+                    {"type": "reasoning", "id": "rs_1", "summary": [{"text": "Plan"}]},
+                    {
+                        "type": "message", "id": "msg_1",
+                        "content": [{"type": "output_text", "text": "Hello!"}]
+                    }
+                ]
+            }
+        })),
+    ]
+    .concat();
+    let (result, _) = run_body(&delta_without_added).await;
+    assert_eq!(
+        result.unwrap().assistant_content,
+        [
+            ContentBlock::Reasoning {
+                text: "Plan".to_owned(),
+                signature: None,
+            },
+            text("Hello!"),
+        ]
+    );
+
+    // Distinct `item_id`s without `output_index` produce distinct text items instead of merging.
+    let two_messages = [
+        frame(&json!({
+            "type": "response.output_text.delta", "item_id": "msg_1", "delta": "First"
+        })),
+        frame(&json!({
+            "type": "response.output_text.delta", "item_id": "msg_2", "delta": "Second"
+        })),
+        completed_minimal.clone(),
+    ]
+    .concat();
+    let (result, _) = run_body(&two_messages).await;
+    assert_eq!(
+        result.unwrap().assistant_content,
+        [text("First"), text("Second")]
+    );
+
+    // An open message announced without an ID accepts the first unknown `item_id` without
+    // duplicating itself, while a second distinct `item_id` starts a separate message.
+    let anonymous_added_then_ids = [
+        frame(&json!({
+            "type": "response.output_item.added", "output_index": 0,
+            "item": {"type": "message", "content": []}
+        })),
+        frame(&json!({
+            "type": "response.output_text.delta", "item_id": "msg_1", "delta": "First"
+        })),
+        frame(&json!({
+            "type": "response.output_text.delta", "item_id": "msg_2", "delta": "Second"
+        })),
+        completed_minimal.clone(),
+    ]
+    .concat();
+    let (result, _) = run_body(&anonymous_added_then_ids).await;
+    assert_eq!(
+        result.unwrap().assistant_content,
+        [text("First"), text("Second")]
+    );
+
+    // Deltas without `output_item.added`, `output_index`, or `item_id` merge cleanly with
+    // `response.completed` without duplicating or dropping items.
+    let fully_anonymous = [
+        frame(&json!({"type": "response.reasoning_summary_text.delta", "delta": "Think "})),
+        frame(&json!({"type": "response.reasoning_summary_text.delta", "delta": "hard"})),
+        frame(&json!({"type": "response.output_text.delta", "delta": "Answer"})),
+        frame(&json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_1", "status": "completed",
+                "output": [
+                    {"type": "reasoning", "id": "rs_1", "summary": [{"text": "Think hard"}]},
+                    {
+                        "type": "message", "id": "msg_1",
+                        "content": [{"type": "output_text", "text": "Answer"}]
+                    }
+                ]
+            }
+        })),
+    ]
+    .concat();
+    let (result, _) = run_body(&fully_anonymous).await;
+    assert_eq!(
+        result.unwrap().assistant_content,
+        [
+            ContentBlock::Reasoning {
+                text: "Think hard".to_owned(),
+                signature: None,
+            },
+            text("Answer"),
+        ]
+    );
+
+    // Checked index allocation still rejects overflow after `u64::MAX`.
+    let overflow = [
+        frame(&json!({
+            "type": "response.output_text.delta", "output_index": u64::MAX, "delta": "a"
+        })),
+        frame(&json!({
+            "type": "response.reasoning_summary_text.delta", "item_id": "rs_1", "delta": "b"
+        })),
+        completed_minimal,
+    ]
+    .concat();
+    malformed(run_body(&overflow).await.0);
+}
