@@ -20,7 +20,7 @@ use oms_contracts::{
 use oms_provider_azure::{
     AzureError, AzureOpenAiResponsesConfig, AzureOpenAiResponsesProvider, AzureReasoningEffort,
     FixedClock, InMemoryContributionResolver, InMemoryReplayPayloadStore, ReplayPayloadStore,
-    model_family,
+    RetryPolicy, model_family,
 };
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
 use serde_json::{Value, json};
@@ -414,13 +414,14 @@ async fn a_lost_response_falls_back_to_the_full_history_once() {
     let broker = Arc::new(ChunkBroker::default());
     broker.push_body(400, &http_error);
     broker.push_body(400, &http_error);
-    let provider = provider(config(), &broker);
+    let provider = provider(config(), &broker).with_retry_policy(RetryPolicy::no_retry());
     assert!(run(&provider, second_plan(&first)).await.0.is_err());
     assert_eq!(broker.bodies().len(), 2);
 
     broker.push_body(429, r#"{"error":{"message":"Rate limit reached"}}"#);
     assert!(run(&provider, second_plan(&first)).await.0.is_err());
     assert_eq!(broker.bodies().len(), 3);
+    assert_eq!(broker.bodies()[2]["previous_response_id"], "resp_1");
 }
 
 #[tokio::test]
@@ -806,7 +807,8 @@ fn has_finished(events: &[ProviderEvent]) -> bool {
 async fn run_body(body: &str) -> (Result<ProviderTurnResult, AzureError>, Vec<ProviderEvent>) {
     let broker = Arc::new(ChunkBroker::default());
     broker.push_body(200, body);
-    run(&provider(config(), &broker), first_plan()).await
+    let provider = provider(config(), &broker).with_retry_policy(RetryPolicy::no_retry());
+    run(&provider, first_plan()).await
 }
 
 #[tokio::test]

@@ -24,7 +24,7 @@ use oms_provider_azure::{
     AzureAuthKind, AzureError, AzureOpenAiResponsesConfig, AzureOpenAiResponsesProvider,
     AzureReasoningEffort, AzureReasoningSummary, AzureServiceTier, EncodeOptions, FallbackReason,
     FixedClock, InMemoryContributionResolver, LogicalCallIdAllocator, MalformedCorrelationKind,
-    PROVIDER_ID, PROVIDER_MODULE_ID, ParseContext, RequestReplayStrategy,
+    PROVIDER_ID, PROVIDER_MODULE_ID, ParseContext, RequestReplayStrategy, RetryPolicy,
     encode_azure_responses_request, encode_azure_responses_request_with_options, is_sse_response,
     parse_azure_deployment_name_map, parse_responses_body, parse_responses_chunks,
     parse_responses_stream, resolve_azure_endpoint, resolve_deployment_name,
@@ -1492,7 +1492,9 @@ async fn run_canned_turn(status: u16, body: &[u8]) -> Result<ProviderTurnResult,
         final_url: "https://contoso-canned.openai.azure.com/openai/v1/responses".to_owned(),
         redirect_count: 0,
     }));
-    let provider = AzureOpenAiResponsesProvider::new(canned_config(), broker).unwrap();
+    let provider = AzureOpenAiResponsesProvider::new(canned_config(), broker)
+        .unwrap()
+        .with_retry_policy(RetryPolicy::no_retry());
     let plan = mk_plan(
         1,
         "gpt-5.4",

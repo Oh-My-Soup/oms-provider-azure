@@ -5,12 +5,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use oms_contracts::{LogicalCallId, ProviderEvent, TokenUsage};
 use serde_json::Value;
-use tokio::sync::mpsc;
 
 use super::{
     ParseContext,
     finish::malformed_correlation,
-    stream::{ensure_acknowledged, send_event},
+    stream::{EventSink, ensure_acknowledged, send_event},
 };
 use crate::{
     config::LogicalCallIdAllocator,
@@ -427,7 +426,7 @@ pub(super) async fn ingest_response_object(
     json: &str,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    sink: &mut EventSink<'_, '_>,
     emit_text_deltas: bool,
 ) -> Result<(), AzureError> {
     if let Some(id) = response
@@ -437,7 +436,7 @@ pub(super) async fn ingest_response_object(
     {
         acc.response_id = Some(id.to_owned());
     }
-    ensure_acknowledged(acc, ctx, event_tx).await?;
+    ensure_acknowledged(acc, ctx, sink).await?;
 
     if let Some(status) = response.get("status").and_then(Value::as_str) {
         acc.status = Some(status.to_owned());
@@ -490,7 +489,7 @@ pub(super) async fn ingest_response_object(
                             if !acc.refusal_emitted {
                                 acc.refusal_emitted = true;
                                 send_event(
-                                    event_tx,
+                                    sink,
                                     ProviderEvent::RefusalDiagnostic {
                                         message: refusal_msg,
                                         provider_code: None,
@@ -545,7 +544,7 @@ pub(super) async fn ingest_response_object(
                 if let Some(OutputItemState::Text { text }) = acc.items.get(&target_idx) {
                     if !text.is_empty() {
                         send_event(
-                            event_tx,
+                            sink,
                             ProviderEvent::TextDelta {
                                 delta: text.clone(),
                             },

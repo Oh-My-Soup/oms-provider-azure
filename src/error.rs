@@ -3,8 +3,8 @@
 use oms_contracts::{ContractError, LogicalCallId};
 pub use oms_provider_support::MalformedCorrelationKind;
 use oms_provider_support::{
-    ErrorCodeField, ErrorScrub, JsonErrorFormat, LogicalCallIdsExhausted, REDACTED_CREDENTIAL,
-    UnresolvedContribution, WireCallIdConflict,
+    ErrorCodeField, ErrorScrub, ImageEncodeError, JsonErrorFormat, LogicalCallIdsExhausted,
+    REDACTED_CREDENTIAL, UnresolvedContribution, WireCallIdConflict,
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
@@ -70,6 +70,10 @@ pub enum AzureError {
     /// The request must contain a prompt contribution whose text is gone.
     #[error(transparent)]
     UnresolvedContribution(#[from] UnresolvedContribution),
+
+    /// Inline image validation, size cap, digest verification, or payload resolution failed.
+    #[error(transparent)]
+    ImageEncode(#[from] ImageEncodeError),
 
     /// Downstream `mpsc::Sender<ProviderEvent>` receiver was dropped mid-stream.
     #[error("provider event stream receiver dropped")]
@@ -172,6 +176,13 @@ impl From<AzureError> for SdkError {
             AzureError::Broker(sdk_err) => sdk_err,
             AzureError::Contract(contract_err) => Self::Contract(contract_err),
             AzureError::InvalidConfig(msg) => Self::InvalidArgument(msg),
+            AzureError::ImageEncode(img_err) => match &img_err {
+                ImageEncodeError::MissingPayload { .. } => Self::NotFound(img_err.to_string()),
+                ImageEncodeError::UnsupportedMediaType { .. }
+                | ImageEncodeError::EmptyPayload { .. }
+                | ImageEncodeError::PayloadTooLarge { .. }
+                | ImageEncodeError::DigestMismatch(_) => Self::InvalidArgument(img_err.to_string()),
+            },
             AzureError::StreamReceiverClosed => {
                 Self::Cancelled("provider event receiver dropped".to_owned())
             }

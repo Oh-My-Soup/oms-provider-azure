@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use oms_contracts::{
     ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
 };
-pub use oms_provider_support::LogicalCallIdAllocator;
+pub use oms_provider_support::{LogicalCallIdAllocator, RetryPolicy};
 pub use oms_sdk::{
     AtomicEpochProvider, Clock, EpochProvider, EpochSnapshot, FixedClock, StaticEpochProvider,
     SystemClock,
@@ -261,6 +261,9 @@ pub struct AzureOpenAiResponsesConfig {
     /// Optional Azure Responses `store` flag (`Some(true)` / `Some(false)` / `None` to omit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_responses: Option<bool>,
+    /// Bounded pre-delta transient HTTP and empty-completion retry policy (`R9`, `R13`).
+    #[serde(default)]
+    pub retry_policy: RetryPolicy,
 }
 
 const fn default_timeout_ms() -> u64 {
@@ -311,6 +314,7 @@ impl AzureOpenAiResponsesConfig {
             continuation_ttl_ms: Some(DEFAULT_CONTINUATION_TTL_MS),
             stream: true,
             store_responses: None,
+            retry_policy: RetryPolicy::default(),
         }
     }
 
@@ -345,6 +349,7 @@ impl AzureOpenAiResponsesConfig {
             continuation_ttl_ms: Some(DEFAULT_CONTINUATION_TTL_MS),
             stream: true,
             store_responses: None,
+            retry_policy: RetryPolicy::default(),
         }
     }
 
@@ -430,6 +435,12 @@ impl AzureOpenAiResponsesConfig {
 
     pub fn with_store_responses(mut self, store: Option<bool>) -> Self {
         self.store_responses = store;
+        self
+    }
+
+    /// Configure the bounded pre-delta transient HTTP and empty-completion [`RetryPolicy`].
+    pub const fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
         self
     }
 

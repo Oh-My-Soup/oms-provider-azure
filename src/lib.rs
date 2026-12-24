@@ -28,6 +28,17 @@
 //! - **Encrypted reasoning**: Reasoning items with `encrypted_content` are kept in a
 //!   [`ReplayPayloadStore`] and sent back as the text that arrived, but only for the same
 //!   endpoint, account and deployment family.
+//! - **Bounded Pre-Delta Transient HTTP & Empty-Completion Retry (`R9`, `R13`)**: Retries
+//!   transient HTTP statuses (`408`/`424`/`429`/`500`/`502`/`503`/`504`/`529`), honors
+//!   `Retry-After` / `retry-after-ms`, and retries benign empty completions strictly before
+//!   any observable assistant delta is emitted downstream.
+//! - **Multimodal `ImageRef` Native Wire Encoding**: Validates image MIME allowlist, size
+//!   caps, and `blob:sha256:` digests fail-closed via [`ImagePayloadResolver`] and emits native
+//!   Azure `OpenAI` Responses `input_image` data-URI blocks.
+//! - **Wave 0 `ModelRequestOptions`**: Implements [`oms_sdk::Provider::stream_turn_with_options`]
+//!   mapping `ServiceTier`, `CacheRetention`, and supported `SamplingParams` (`temperature`,
+//!   `top_p`, `max_output_tokens`, `stop`) onto wire requests while keeping `stream_turn`
+//!   backwards-compatible.
 //! - **Streaming**: Events are sent as the response arrives.
 //! - **UTF-8-Safe Chunked SSE Parsing**: Incrementally buffers raw bytes across network
 //!   chunk boundaries so multi-byte UTF-8 characters split across frames decode losslessly.
@@ -46,14 +57,16 @@ pub use config::{
     AzureOpenAiResponsesConfig, AzureReasoningEffort, AzureReasoningSummary, AzureServiceTier,
     Clock, DEFAULT_COMPAT_CLASS, DEFAULT_CONTINUATION_TTL_MS, DEFAULT_ENCODING_REV,
     DEFAULT_TIMEOUT_MS, EpochProvider, EpochSnapshot, FixedClock, LogicalCallIdAllocator,
-    PROVIDER_ID, PROVIDER_MODULE_ID, PROVIDER_VERSION, StaticEpochProvider, SystemClock,
-    model_family, parse_azure_deployment_name_map, resolve_azure_endpoint, resolve_deployment_name,
+    PROVIDER_ID, PROVIDER_MODULE_ID, PROVIDER_VERSION, RetryPolicy, StaticEpochProvider,
+    SystemClock, model_family, parse_azure_deployment_name_map, resolve_azure_endpoint,
+    resolve_deployment_name,
 };
 pub use encode::{
-    ContributionResolver, EncodeOptions, EncodedResponsesRequest, FallbackReason,
-    InMemoryContributionResolver, RequestReplayStrategy, compute_projection_digest,
-    effective_model, encode_azure_responses_request, encode_azure_responses_request_with_options,
-    encode_tool_descriptor, encode_tool_outcome,
+    ContributionResolver, EncodeOptions, EncodedImageBlock, EncodedResponsesRequest,
+    FallbackReason, ImageDetail, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
+    InMemoryContributionResolver, InMemoryImagePayloadResolver, RequestReplayStrategy,
+    compute_projection_digest, effective_model, encode_azure_responses_request,
+    encode_azure_responses_request_with_options, encode_tool_descriptor, encode_tool_outcome,
 };
 pub use error::{AzureError, MalformedCorrelationKind};
 pub use oms_contracts::ProviderEvent as ProviderStreamEvent;

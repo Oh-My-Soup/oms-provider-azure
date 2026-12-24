@@ -12,12 +12,11 @@ use oms_provider_support::{
 };
 use serde::de::IgnoredAny;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 
 use super::{
     AzureCallCorrelation, AzureReplayPayload, ParseContext,
     output_items::{OutputItemState, StreamAccumulator},
-    stream::send_event,
+    stream::{EventSink, send_event},
 };
 use crate::{
     config::PROVIDER_MODULE_ID,
@@ -44,7 +43,7 @@ pub(super) fn malformed_correlation(
 pub(super) async fn finalize_turn(
     mut acc: StreamAccumulator,
     ctx: &ParseContext,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    sink: &mut EventSink<'_, '_>,
     replay_store: Option<&dyn ReplayPayloadStore>,
 ) -> Result<ProviderTurnResult, AzureError> {
     let usage = acc.usage.unwrap_or_default();
@@ -75,7 +74,7 @@ pub(super) async fn finalize_turn(
                 (Some("refusal".to_owned()), msg)
             };
             send_event(
-                event_tx,
+                sink,
                 ProviderEvent::RefusalDiagnostic {
                     message,
                     provider_code,
@@ -85,7 +84,7 @@ pub(super) async fn finalize_turn(
         }
 
         if has_usage {
-            send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+            send_event(sink, ProviderEvent::UsageUpdate(usage)).await?;
         }
 
         let finish_reason = if is_content_filter {
@@ -103,7 +102,7 @@ pub(super) async fn finalize_turn(
             replay_attachments: Vec::new(),
             continuation: None,
         };
-        send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
+        send_event(sink, ProviderEvent::Completed(result.clone())).await?;
         return Ok(result);
     }
 
@@ -242,11 +241,11 @@ pub(super) async fn finalize_turn(
     }
 
     for spec in &tool_calls {
-        send_event(event_tx, ProviderEvent::ToolCallProposed(spec.clone())).await?;
+        send_event(sink, ProviderEvent::ToolCallProposed(spec.clone())).await?;
     }
 
     if has_usage {
-        send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+        send_event(sink, ProviderEvent::UsageUpdate(usage)).await?;
     }
 
     let replay_attachments = build_replay_attachments(
@@ -257,11 +256,7 @@ pub(super) async fn finalize_turn(
         replay_store,
     )?;
     for att in &replay_attachments {
-        send_event(
-            event_tx,
-            ProviderEvent::ReplayAttachmentProduced(att.clone()),
-        )
-        .await?;
+        send_event(sink, ProviderEvent::ReplayAttachmentProduced(att.clone())).await?;
     }
 
     let stored_response_id = acc.response_id.as_ref().filter(|_| !acc.is_unstored);
@@ -277,7 +272,7 @@ pub(super) async fn finalize_turn(
             .map(|ttl| ctx.now_unix_ms.saturating_add(ttl)),
     });
     if let Some(ref cont) = continuation {
-        send_event(event_tx, ProviderEvent::ContinuationUpdated(cont.clone())).await?;
+        send_event(sink, ProviderEvent::ContinuationUpdated(cont.clone())).await?;
     }
 
     let finish_reason = determine_finish_reason(
@@ -297,7 +292,7 @@ pub(super) async fn finalize_turn(
         continuation,
     };
 
-    send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
+    send_event(sink, ProviderEvent::Completed(result.clone())).await?;
     Ok(result)
 }
 
