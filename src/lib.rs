@@ -37,8 +37,8 @@
 //!   Azure `OpenAI` Responses `input_image` data-URI blocks.
 //! - **Wave 0 `ModelRequestOptions`**: Implements [`oms_sdk::Provider::stream_turn_with_options`]
 //!   mapping `ServiceTier`, `CacheRetention`, and supported `SamplingParams` (`temperature`,
-//!   `top_p`, `max_output_tokens`, `stop`) onto wire requests while keeping `stream_turn`
-//!   backwards-compatible.
+//!   `top_p`, `max_output_tokens`; omitting unsupported Responses top-level `top_k` and
+//!   `stop`) onto wire requests while keeping `stream_turn` backwards-compatible.
 //! - **Streaming**: Events are sent as the response arrives.
 //! - **UTF-8-Safe Chunked SSE Parsing**: Incrementally buffers raw bytes across network
 //!   chunk boundaries so multi-byte UTF-8 characters split across frames decode losslessly.

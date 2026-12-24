@@ -44,7 +44,7 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{Notify, mpsc},
 };
 use url::Url;
 
@@ -1430,7 +1430,14 @@ async fn stream_turn_with_options_maps_service_tier_cache_retention_and_sampling
     assert_eq!(body1["temperature"], 0.35);
     assert_eq!(body1["top_p"], 0.9);
     assert_eq!(body1["max_output_tokens"], 1024);
-    assert_eq!(body1["stop"], json!(["END", "###"]));
+    assert!(
+        body1.get("stop").is_none(),
+        "Azure OpenAI Responses must not emit unsupported top-level stop"
+    );
+    assert!(
+        body1.get("stop_sequences").is_none(),
+        "Azure OpenAI Responses must not emit unsupported top-level stop_sequences"
+    );
     assert!(
         body1.get("top_k").is_none(),
         "Azure OpenAI Responses must not emit unsupported top_k"
@@ -1559,4 +1566,387 @@ fn config_retry_policy_deserializes_with_defaults_and_exposes_accessor() {
     let broker = Arc::new(QueuedStreamBroker::default());
     let provider = AzureOpenAiResponsesProvider::new(configured, broker).unwrap();
     assert_eq!(provider.retry_policy(), custom_policy);
+}
+
+#[test]
+fn encode_responses_request_omits_unsupported_stop_and_top_k_sampling_fields() {
+    let sampling = SamplingParams::new()
+        .with_temperature(0.4)
+        .unwrap()
+        .with_top_p(0.85)
+        .unwrap()
+        .with_top_k(32)
+        .unwrap()
+        .with_max_output_tokens(2048)
+        .unwrap()
+        .with_stop_sequences(vec!["STOP".to_owned(), "DONE".to_owned()])
+        .unwrap();
+    let request_options = ModelRequestOptions::new().with_sampling(sampling).unwrap();
+
+    for cfg in [
+        sample_config(),
+        sample_config().with_api_version("2025-04-01-preview"),
+    ] {
+        let encoded = encode_azure_responses_request_with_options(
+            &cfg,
+            &simple_text_plan("check sampling"),
+            &EncodeOptions::new(1_700_800_000_000).with_request_options(&request_options),
+        )
+        .unwrap();
+
+        assert_eq!(encoded.body["temperature"], 0.4);
+        assert_eq!(encoded.body["top_p"], 0.85);
+        assert_eq!(encoded.body["max_output_tokens"], 2048);
+        assert!(encoded.body.get("stop").is_none());
+        assert!(encoded.body.get("stop_sequences").is_none());
+        assert!(encoded.body.get("top_k").is_none());
+    }
+}
+
+// ============================================================================
+// Receiver-Closure Cancellation Guards During Pre-Delta Retries & Event Gating
+// ============================================================================
+
+type ChunkReceiver = mpsc::Receiver<Result<Vec<u8>, SdkError>>;
+
+struct ChannelStreamBroker {
+    requests: Mutex<usize>,
+    chunk_rx: Mutex<Option<ChunkReceiver>>,
+    started: Arc<Notify>,
+}
+
+#[async_trait]
+impl HttpCredentialBroker for ChannelStreamBroker {
+    async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        Err(SdkError::Internal("unused".to_owned()))
+    }
+
+    async fn execute_http_stream(
+        &self,
+        req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        *self.requests.lock().unwrap() += 1;
+        self.started.notify_one();
+        let chunks = self
+            .chunk_rx
+            .lock()
+            .unwrap()
+            .take()
+            .expect("single stream expected");
+        Ok(HttpBrokerStreamResponse {
+            status: 200,
+            headers: BTreeMap::from([("content-type".to_owned(), "text/event-stream".to_owned())]),
+            final_url: req.url,
+            redirect_count: 0,
+            chunks,
+        })
+    }
+}
+
+struct HangingHttpBroker {
+    requests: Mutex<usize>,
+    started: Arc<Notify>,
+}
+
+#[async_trait]
+impl HttpCredentialBroker for HangingHttpBroker {
+    async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        Err(SdkError::Internal("unused".to_owned()))
+    }
+
+    async fn execute_http_stream(
+        &self,
+        _req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        *self.requests.lock().unwrap() += 1;
+        self.started.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn dropping_event_receiver_before_turn_aborts_without_issuing_http_request() {
+    let broker = Arc::new(QueuedStreamBroker::default());
+    let provider = AzureOpenAiResponsesProvider::new(sample_config(), broker.clone())
+        .unwrap()
+        .with_retry_policy(RetryPolicy::default());
+
+    let (tx, rx) = mpsc::channel(8);
+    drop(rx);
+
+    let err = provider
+        .stream_turn_typed(simple_text_plan("already cancelled"), tx)
+        .await
+        .unwrap_err();
+    assert_eq!(err, AzureError::StreamReceiverClosed);
+    assert_eq!(broker.request_count(), 0);
+
+    let (tx_trait, rx_trait) = mpsc::channel(8);
+    drop(rx_trait);
+    let trait_err = provider
+        .stream_turn(simple_text_plan("already cancelled trait"), tx_trait)
+        .await
+        .unwrap_err();
+    assert!(matches!(trait_err, SdkError::Cancelled(_)));
+    assert_eq!(broker.request_count(), 0);
+}
+
+#[tokio::test]
+async fn dropping_event_receiver_during_retry_backoff_aborts_promptly_without_second_request() {
+    // 1. Mock broker returning 429 with 30s Retry-After: dropping rx must abort immediately.
+    let broker = Arc::new(QueuedStreamBroker::default());
+    let first_attempt_sent = Arc::new(Notify::new());
+    let first_attempt_notify = first_attempt_sent.clone();
+    broker.on_first_request(move || {
+        first_attempt_notify.notify_one();
+    });
+    broker.push_body(
+        429,
+        &[("Retry-After", "30")],
+        r#"{"error":{"code":"rate_limit_exceeded","message":"slow down"}}"#,
+    );
+    broker.push_body(
+        200,
+        &[("content-type", "text/event-stream")],
+        &sse_text_response("resp_never_called", "must never be reached"),
+    );
+
+    let slow_retry_policy = RetryPolicy::default()
+        .with_max_attempts(4)
+        .with_base_delay(Duration::from_secs(30))
+        .with_max_delay(Duration::from_secs(30))
+        .with_max_total_wait(Duration::from_secs(60));
+    let provider = Arc::new(
+        AzureOpenAiResponsesProvider::new(sample_config(), broker.clone())
+            .unwrap()
+            .with_clock(Arc::new(FixedClock::new(1_700_800_000_000)))
+            .with_retry_policy(slow_retry_policy),
+    );
+
+    let (tx, rx) = mpsc::channel(16);
+    let provider_task = provider.clone();
+    let started = tokio::time::Instant::now();
+    let handle = tokio::spawn(async move {
+        provider_task
+            .stream_turn_typed(simple_text_plan("cancel during 429 backoff"), tx)
+            .await
+    });
+
+    first_attempt_sent.notified().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    drop(rx);
+
+    let err = tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("turn must abort promptly instead of sleeping 30s Retry-After")
+        .expect("task join")
+        .unwrap_err();
+    let elapsed = started.elapsed();
+
+    assert_eq!(err, AzureError::StreamReceiverClosed);
+    assert_eq!(broker.request_count(), 1);
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "expected prompt cancellation during 30s Retry-After backoff, elapsed={elapsed:?}"
+    );
+
+    // 2. Live HTTP server returning 503 + 30s Retry-After through ScopedHttpCredentialBroker.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server_hits = Arc::new(Mutex::new(0usize));
+    let server_hits_bg = server_hits.clone();
+    let response_sent = Arc::new(Notify::new());
+    let response_sent_bg = response_sent.clone();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let _req = read_http_request(&mut stream).await;
+        *server_hits_bg.lock().unwrap() += 1;
+        write_http_response(
+            &mut stream,
+            "503 Service Unavailable",
+            "application/json",
+            &[("Retry-After", "30")],
+            br#"{"error":{"code":"service_unavailable","message":"try later"}}"#,
+        )
+        .await;
+        response_sent_bg.notify_one();
+    });
+
+    let base_url = format!("http://{addr}/openai/v1");
+    let resolved_url = format!("http://{addr}/openai/v1/responses");
+    let (secret_handle, scoped_broker) =
+        build_scoped_broker(&resolved_url, "az-cancel-key", "secret-cancel-key");
+    let cfg = AzureOpenAiResponsesConfig::from_base_url(
+        &base_url,
+        "gpt-5.4",
+        ProviderAccountAffinity::new("acct-cancel").unwrap(),
+        secret_handle,
+    )
+    .with_retry_policy(slow_retry_policy);
+    let live_provider = Arc::new(AzureOpenAiResponsesProvider::new(cfg, scoped_broker).unwrap());
+
+    let (tx_live, rx_live) = mpsc::channel(16);
+    let live_provider_task = live_provider.clone();
+    let live_started = tokio::time::Instant::now();
+    let live_handle = tokio::spawn(async move {
+        live_provider_task
+            .stream_turn_with_options(
+                simple_text_plan("cancel live 503 backoff"),
+                ModelRequestOptions::default(),
+                tx_live,
+            )
+            .await
+    });
+
+    response_sent.notified().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    drop(rx_live);
+
+    let live_err = tokio::time::timeout(Duration::from_secs(2), live_handle)
+        .await
+        .expect("live turn must abort promptly on receiver drop")
+        .expect("live task join")
+        .unwrap_err();
+    server.await.expect("server join");
+
+    assert!(matches!(live_err, SdkError::Cancelled(_)));
+    assert_eq!(*server_hits.lock().unwrap(), 1);
+    assert!(
+        live_started.elapsed() < Duration::from_secs(2),
+        "expected prompt live cancellation"
+    );
+}
+
+#[tokio::test]
+async fn dropping_event_receiver_during_empty_completion_aborts_without_empty_retry() {
+    let slow_empty_policy = RetryPolicy::default()
+        .with_max_attempts(1)
+        .with_base_delay(Duration::from_secs(30))
+        .with_max_delay(Duration::from_secs(30))
+        .with_max_total_wait(Duration::from_secs(60))
+        .with_empty_completion_retries(2);
+
+    // 1. Receiver dropped during empty-completion retry backoff sleep.
+    let broker_backoff = Arc::new(QueuedStreamBroker::default());
+    let first_sent = Arc::new(Notify::new());
+    let first_sent_cb = first_sent.clone();
+    broker_backoff.on_first_request(move || {
+        first_sent_cb.notify_one();
+    });
+    broker_backoff.push_body(
+        200,
+        &[("content-type", "text/event-stream")],
+        &sse_empty_completion("resp_empty_1", 0),
+    );
+    broker_backoff.push_body(
+        200,
+        &[("content-type", "text/event-stream")],
+        &sse_text_response("resp_never_sent", "must never retry"),
+    );
+
+    let provider_backoff = Arc::new(
+        AzureOpenAiResponsesProvider::new(sample_config(), broker_backoff.clone())
+            .unwrap()
+            .with_clock(Arc::new(FixedClock::new(1_700_800_000_000)))
+            .with_retry_policy(slow_empty_policy),
+    );
+
+    let (tx_backoff, rx_backoff) = mpsc::channel(16);
+    let provider_task = provider_backoff.clone();
+    let started = tokio::time::Instant::now();
+    let handle = tokio::spawn(async move {
+        provider_task
+            .stream_turn_typed(simple_text_plan("cancel during empty backoff"), tx_backoff)
+            .await
+    });
+
+    first_sent.notified().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    drop(rx_backoff);
+
+    let err = tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("empty-completion retry backoff must abort promptly when receiver drops")
+        .expect("task join")
+        .unwrap_err();
+    assert_eq!(err, AzureError::StreamReceiverClosed);
+    assert_eq!(broker_backoff.request_count(), 1);
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    // 2. Receiver dropped while SSE stream is open after `response.created`, before `response.completed`.
+    let (chunk_tx, chunk_rx) = mpsc::channel(4);
+    let stream_started = Arc::new(Notify::new());
+    let stream_broker = Arc::new(ChannelStreamBroker {
+        requests: Mutex::new(0),
+        chunk_rx: Mutex::new(Some(chunk_rx)),
+        started: stream_started.clone(),
+    });
+    let stream_provider = Arc::new(
+        AzureOpenAiResponsesProvider::new(sample_config(), stream_broker.clone())
+            .unwrap()
+            .with_retry_policy(slow_empty_policy),
+    );
+
+    let (tx_stream, rx_stream) = mpsc::channel(16);
+    let stream_provider_task = stream_provider.clone();
+    let stream_handle = tokio::spawn(async move {
+        stream_provider_task
+            .stream_turn_typed(simple_text_plan("cancel mid-empty stream"), tx_stream)
+            .await
+    });
+
+    stream_started.notified().await;
+    chunk_tx
+        .send(Ok(sse_frame(&json!({
+            "type": "response.created",
+            "response": { "id": "resp_open_empty", "status": "in_progress" }
+        }))
+        .into_bytes()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    drop(rx_stream);
+
+    let stream_err = tokio::time::timeout(Duration::from_secs(2), stream_handle)
+        .await
+        .expect("open pre-delta stream must abort promptly on receiver drop")
+        .expect("stream task join")
+        .unwrap_err();
+    assert_eq!(stream_err, AzureError::StreamReceiverClosed);
+    assert_eq!(*stream_broker.requests.lock().unwrap(), 1);
+    drop(chunk_tx);
+}
+
+#[tokio::test]
+async fn dropping_event_receiver_during_in_flight_http_request_aborts_promptly() {
+    let started = Arc::new(Notify::new());
+    let broker = Arc::new(HangingHttpBroker {
+        requests: Mutex::new(0),
+        started: started.clone(),
+    });
+    let provider = Arc::new(
+        AzureOpenAiResponsesProvider::new(sample_config(), broker.clone())
+            .unwrap()
+            .with_retry_policy(RetryPolicy::default()),
+    );
+
+    let (tx, rx) = mpsc::channel(8);
+    let provider_task = provider.clone();
+    let handle = tokio::spawn(async move {
+        provider_task
+            .stream_turn_typed(simple_text_plan("hang in flight"), tx)
+            .await
+    });
+
+    started.notified().await;
+    drop(rx);
+
+    let err = tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("in-flight HTTP request must abort promptly when receiver drops")
+        .expect("task join")
+        .unwrap_err();
+    assert_eq!(err, AzureError::StreamReceiverClosed);
+    assert_eq!(*broker.requests.lock().unwrap(), 1);
 }

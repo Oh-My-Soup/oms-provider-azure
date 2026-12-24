@@ -433,11 +433,9 @@ pub fn encode_azure_responses_request_with_options(
         if let Some(top_p) = sampling.top_p() {
             body.insert("top_p".to_owned(), json!(top_p));
         }
-        // Azure OpenAI Responses API does not support `top_k`; omit it rather than sending
-        // an unsupported top-level parameter.
-        if !sampling.stop_sequences().is_empty() {
-            body.insert("stop".to_owned(), json!(sampling.stop_sequences()));
-        }
+        // Azure OpenAI Responses API does not support top-level `top_k` or `stop`;
+        // omit both rather than sending unsupported top-level parameters while still
+        // validating them above via `ModelRequestOptions::validate()`.
     }
     if let Some(store) = config.store_responses {
         body.insert("store".to_owned(), Value::Bool(store));
