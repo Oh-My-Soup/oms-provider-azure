@@ -1,5 +1,7 @@
 //! Error definitions for `oms-provider-azure` (RFC-0001 v5 §4.4 Slot 1, B4, B5, R19).
 
+use std::time::Duration;
+
 use oms_contracts::{ContractError, LogicalCallId};
 pub use oms_provider_support::MalformedCorrelationKind;
 use oms_provider_support::{
@@ -45,11 +47,15 @@ pub enum AzureError {
     InvalidConfig(String),
 
     /// HTTP credential broker returned a non-2xx status code.
-    #[error("Azure OpenAI Responses HTTP error {status} (code={provider_code:?}): {body_excerpt}")]
+    #[error(
+        "Azure OpenAI Responses HTTP error {status} (code={provider_code:?}, retryable={retryable}): {body_excerpt}"
+    )]
     HttpStatus {
         status: u16,
         provider_code: Option<String>,
         body_excerpt: String,
+        retryable: bool,
+        retry_after: Option<Duration>,
     },
 
     /// Provider emitted an explicit `response.failed` or `error` event.
@@ -104,6 +110,7 @@ impl AzureError {
                 status,
                 provider_code,
                 body_excerpt,
+                ..
             } => names_lost_response(*status, provider_code.as_deref(), body_excerpt),
             Self::ProviderResponseFailed {
                 code: Some(code), ..
@@ -121,6 +128,7 @@ impl AzureError {
                 status: 400,
                 provider_code,
                 body_excerpt,
+                ..
             } => {
                 let message = body_excerpt.to_ascii_lowercase();
                 provider_code.as_deref() == Some(INVALID_CONTENT)
@@ -182,6 +190,37 @@ impl From<AzureError> for SdkError {
             AzureError::Broker(sdk_err) => sdk_err,
             AzureError::Contract(contract_err) => Self::Contract(contract_err),
             AzureError::InvalidConfig(msg) => Self::InvalidArgument(msg),
+            AzureError::HttpStatus {
+                status,
+                ref provider_code,
+                ref body_excerpt,
+                retryable,
+                retry_after,
+            } => {
+                let context_overflow =
+                    is_azure_context_overflow(status, provider_code.as_deref(), body_excerpt);
+                Self::ProviderRejected {
+                    status,
+                    retryable: retryable && !context_overflow,
+                    retry_after,
+                    context_overflow,
+                    message: err.to_string(),
+                }
+            }
+            AzureError::ProviderResponseFailed {
+                ref code,
+                ref message,
+            } => {
+                let (status, retryable) = classify_azure_stream_error(code.as_deref());
+                let context_overflow = is_azure_context_overflow(status, code.as_deref(), message);
+                Self::ProviderRejected {
+                    status,
+                    retryable: retryable && !context_overflow,
+                    retry_after: None,
+                    context_overflow,
+                    message: err.to_string(),
+                }
+            }
             AzureError::ImageEncode(img_err) => match &img_err {
                 ImageEncodeError::MissingPayload { .. } => Self::NotFound(img_err.to_string()),
                 ImageEncodeError::UnsupportedMediaType { .. }
@@ -193,9 +232,69 @@ impl From<AzureError> for SdkError {
             AzureError::StreamReceiverClosed => {
                 Self::Cancelled("provider event receiver dropped".to_owned())
             }
-            other => Self::Internal(other.to_string()),
+            AzureError::MalformedNativeCorrelation { .. }
+            | AzureError::IdOverflow(_)
+            | AzureError::MalformedResponse(_)
+            | AzureError::Json(_)
+            | AzureError::UnresolvedContribution(_) => Self::Internal(err.to_string()),
         }
     }
+}
+
+/// Classify an Azure Responses in-stream `response.failed` / `error` code into a synthetic HTTP
+/// status and retryability flag (`CS-85`).
+pub(crate) fn classify_azure_stream_error(code: Option<&str>) -> (u16, bool) {
+    let Some(raw) = code else {
+        return (400, false);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "rate_limit_exceeded" | "too_many_requests" => (429, true),
+        "server_is_overloaded"
+        | "slow_down"
+        | "overloaded"
+        | "overloaded_error"
+        | "service_unavailable" => (503, true),
+        "server_error" | "internal_error" => (500, true),
+        "authentication_error" | "invalid_api_key" | "unauthorized" => (401, false),
+        "permission_denied" | "forbidden" | "insufficient_quota" => (403, false),
+        "not_found"
+        | "model_not_found"
+        | "deployment_not_found"
+        | "previous_response_not_found"
+        | "response_not_found" => (404, false),
+        "request_too_large" => (413, false),
+        _ => (400, false),
+    }
+}
+
+/// Detect Azure `OpenAI` Responses context-window overflow rejections without misclassifying rate
+/// limits or token-per-minute quota errors.
+fn is_azure_context_overflow(status: u16, code: Option<&str>, message: &str) -> bool {
+    if status == 429
+        || code.is_some_and(|raw| {
+            raw.eq_ignore_ascii_case("rate_limit_exceeded")
+                || raw.eq_ignore_ascii_case("too_many_requests")
+        })
+    {
+        return false;
+    }
+    if code.is_some_and(|raw| raw.eq_ignore_ascii_case("context_length_exceeded")) {
+        return true;
+    }
+    if !matches!(status, 400 | 413) {
+        return false;
+    }
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("per min") || lower.contains("per minute") || lower.contains("rate limit") {
+        return false;
+    }
+    lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("exceeds the context window")
+        || lower.contains("exceed the model's maximum context")
+        || lower.contains("prompt is too long")
+        || lower.contains("input is too long")
+        || lower.contains("context window")
 }
 
 /// Match a bare Azure API key at `start`. These keys have no prefix, only a fixed shape:

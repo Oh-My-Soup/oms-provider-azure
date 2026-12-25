@@ -3,7 +3,7 @@
 //!   `Retry-After` / `retry-after-ms`, `x-should-retry`, zero-quota `429`, and `RedirectPolicy::DenyAll`
 //! - Turn-start epoch snapshotting, non-retry of `TimedOut` or post-delta failures (`R9`, `R13`),
 //!   and delivery of `RequestAcknowledged` on pre-delta failed responses
-//! - Safe benign empty-completion retry via `evaluate_empty_completion_retry`
+//! - Safe benign empty-completion retry via shared `oms_provider_support::retry` classification
 //! - Native multimodal `ImageRef` wire encoding (`input_image` data URIs) with placeholder fallback
 //!   when no resolver or blob is available, and fail-closed digest/MIME/size validation
 //! - `ModelRequestOptions` (`ServiceTier`, `CacheRetention`, `SamplingParams`) via
@@ -392,7 +392,7 @@ async fn drain_events(mut rx: mpsc::Receiver<ProviderEvent>) -> Vec<ProviderEven
 }
 
 // ============================================================================
-// Deliverable 1: Pre-Delta Transient HTTP Retries, Retry-After, and Empty-Completion Retry
+// Pre-Delta Transient HTTP Retries, Retry-After, and Empty-Completion Retry
 // ============================================================================
 
 #[tokio::test]
@@ -1100,7 +1100,7 @@ async fn benign_empty_completion_retries_cleanly_without_duplicate_events_and_en
 }
 
 // ============================================================================
-// Deliverable 2: Real Multimodal `ImageRef` Native Wire Encoding + Validation
+// Real Multimodal `ImageRef` Native Wire Encoding + Validation
 // ============================================================================
 
 #[tokio::test]
@@ -1407,7 +1407,7 @@ async fn multimodal_image_ref_degrades_unresolvable_images_to_placeholder_and_fa
 }
 
 // ============================================================================
-// Deliverable 3: `ModelRequestOptions` Support + Backwards Compatibility
+// `ModelRequestOptions` Support + Backwards Compatibility
 // ============================================================================
 
 #[tokio::test]
@@ -2025,4 +2025,198 @@ async fn dropping_event_receiver_during_in_flight_http_request_aborts_promptly()
         .unwrap_err();
     assert_eq!(err, AzureError::StreamReceiverClosed);
     assert_eq!(*broker.requests.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn provider_stream_turn_surfaces_http_and_stream_rejections_as_structured_provider_rejected()
+{
+    // 1. HTTP 429 with Retry-After surfaces structured retryable ProviderRejected with retry_after.
+    let broker_429 = Arc::new(QueuedStreamBroker::default());
+    broker_429.push_body(
+        429,
+        &[("Retry-After", "45")],
+        r#"{"error":{"code":"rate_limit_exceeded","message":"rate limit hit"}}"#,
+    );
+    let provider_429 = AzureOpenAiResponsesProvider::new(sample_config(), broker_429)
+        .unwrap()
+        .with_retry_policy(RetryPolicy::no_retry());
+    let (tx, _rx) = mpsc::channel(8);
+    let err_429 = Provider::stream_turn(&provider_429, simple_text_plan("rate limit"), tx)
+        .await
+        .unwrap_err();
+    match err_429 {
+        SdkError::ProviderRejected {
+            status,
+            retryable,
+            retry_after,
+            context_overflow,
+            message,
+        } => {
+            assert_eq!(status, 429);
+            assert!(retryable);
+            assert_eq!(retry_after, Some(Duration::from_secs(45)));
+            assert!(!context_overflow);
+            assert!(message.contains("rate limit hit"), "{message}");
+        }
+        other => panic!("expected SdkError::ProviderRejected for 429, got {other:?}"),
+    }
+
+    // 2. HTTP 400 with context_length_exceeded sets context_overflow=true and retryable=false.
+    let broker_overflow = Arc::new(QueuedStreamBroker::default());
+    broker_overflow.push_body(
+        400,
+        &[],
+        r#"{"error":{"code":"context_length_exceeded","message":"Your input exceeds the context window of this model."}}"#,
+    );
+    let provider_overflow = AzureOpenAiResponsesProvider::new(sample_config(), broker_overflow)
+        .unwrap()
+        .with_retry_policy(RetryPolicy::no_retry());
+    let (tx, _rx) = mpsc::channel(8);
+    let err_overflow = Provider::stream_turn(&provider_overflow, simple_text_plan("too long"), tx)
+        .await
+        .unwrap_err();
+    match err_overflow {
+        SdkError::ProviderRejected {
+            status,
+            retryable,
+            retry_after,
+            context_overflow,
+            ..
+        } => {
+            assert_eq!(status, 400);
+            assert!(!retryable);
+            assert_eq!(retry_after, None);
+            assert!(context_overflow);
+        }
+        other => panic!("expected SdkError::ProviderRejected for overflow, got {other:?}"),
+    }
+
+    // 3. In-stream `server_is_overloaded` and `slow_down` retry pre-delta, and when exhausted
+    //    surface structured retryable ProviderRejected (503).
+    let broker_overloaded = Arc::new(QueuedStreamBroker::default());
+    let overloaded_sse = sse_frame(&json!({
+        "type": "response.failed",
+        "response": {
+            "id": "resp_overloaded",
+            "status": "failed",
+            "error": { "code": "server_is_overloaded", "message": "server is overloaded" }
+        }
+    }));
+    broker_overloaded.push_body(
+        200,
+        &[("content-type", "text/event-stream")],
+        &overloaded_sse,
+    );
+    broker_overloaded.push_body(
+        200,
+        &[("content-type", "text/event-stream")],
+        &overloaded_sse,
+    );
+    let provider_overloaded =
+        AzureOpenAiResponsesProvider::new(sample_config(), broker_overloaded.clone())
+            .unwrap()
+            .with_retry_policy(fast_retry_policy().with_max_attempts(2));
+    let (tx, _rx) = mpsc::channel(8);
+    let err_overloaded = Provider::stream_turn(
+        &provider_overloaded,
+        simple_text_plan("overloaded stream"),
+        tx,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(broker_overloaded.request_count(), 2);
+    match err_overloaded {
+        SdkError::ProviderRejected {
+            status,
+            retryable,
+            retry_after,
+            context_overflow,
+            ..
+        } => {
+            assert_eq!(status, 503);
+            assert!(retryable);
+            assert_eq!(retry_after, None);
+            assert!(!context_overflow);
+        }
+        other => panic!("expected SdkError::ProviderRejected for stream overload, got {other:?}"),
+    }
+
+    // 4. In-stream `slow_down` recovers cleanly on pre-delta retry.
+    let broker_slow_down = Arc::new(QueuedStreamBroker::default());
+    let slow_down_sse = sse_frame(&json!({
+        "type": "error",
+        "error": { "code": "slow_down", "message": "please slow down" }
+    }));
+    broker_slow_down.push_body(
+        200,
+        &[("content-type", "text/event-stream")],
+        &slow_down_sse,
+    );
+    broker_slow_down.push_body(
+        200,
+        &[("content-type", "text/event-stream")],
+        &sse_text_response("resp_after_slow_down", "Recovered after slow_down"),
+    );
+    let provider_slow_down =
+        AzureOpenAiResponsesProvider::new(sample_config(), broker_slow_down.clone())
+            .unwrap()
+            .with_retry_policy(fast_retry_policy().with_max_attempts(2));
+    let (tx, _rx) = mpsc::channel(8);
+    let recovered = Provider::stream_turn(&provider_slow_down, simple_text_plan("slow down"), tx)
+        .await
+        .expect("slow_down stream error should retry pre-delta");
+    assert_eq!(broker_slow_down.request_count(), 2);
+    assert_eq!(
+        recovered.response_id.as_deref(),
+        Some("resp_after_slow_down")
+    );
+
+    // 5. In-stream `context_length_exceeded` surfaces context_overflow=true without retrying.
+    let broker_stream_overflow = Arc::new(QueuedStreamBroker::default());
+    let stream_overflow_sse = sse_frame(&json!({
+        "type": "response.failed",
+        "response": {
+            "id": "resp_ctx_overflow",
+            "status": "failed",
+            "error": {
+                "code": "context_length_exceeded",
+                "message": "Input exceeds context window."
+            }
+        }
+    }));
+    broker_stream_overflow.push_body(
+        200,
+        &[("content-type", "text/event-stream")],
+        &stream_overflow_sse,
+    );
+    let provider_stream_overflow =
+        AzureOpenAiResponsesProvider::new(sample_config(), broker_stream_overflow.clone())
+            .unwrap()
+            .with_retry_policy(fast_retry_policy().with_max_attempts(3));
+    let (tx, _rx) = mpsc::channel(8);
+    let err_stream_overflow = Provider::stream_turn(
+        &provider_stream_overflow,
+        simple_text_plan("stream overflow"),
+        tx,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(broker_stream_overflow.request_count(), 1);
+    match err_stream_overflow {
+        SdkError::ProviderRejected {
+            status,
+            retryable,
+            retry_after,
+            context_overflow,
+            ..
+        } => {
+            assert_eq!(status, 400);
+            assert!(!retryable);
+            assert_eq!(retry_after, None);
+            assert!(context_overflow);
+        }
+        other => {
+            panic!("expected SdkError::ProviderRejected for stream context overflow, got {other:?}")
+        }
+    }
 }

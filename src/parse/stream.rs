@@ -53,17 +53,6 @@ pub(crate) async fn race_receiver_closed<T>(
 /// `RequestAcknowledged` arrives immediately while retries never duplicate acknowledgements
 /// or terminal events (`R9`, `R13`, `CS-85`).
 pub(crate) async fn parse_response_gated(
-    body: ResponseBody,
-    ctx: &ParseContext,
-    id_alloc: &LogicalCallIdAllocator,
-    event_tx: &mpsc::Sender<ProviderEvent>,
-    gate: &mut EventGate<'_>,
-    replay_store: &dyn ReplayPayloadStore,
-) -> Result<ProviderTurnResult, AzureError> {
-    parse_response_into_gate(body, ctx, id_alloc, event_tx, gate, replay_store).await
-}
-
-async fn parse_response_into_gate(
     mut body: ResponseBody,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,

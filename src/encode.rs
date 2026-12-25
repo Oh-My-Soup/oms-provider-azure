@@ -623,22 +623,23 @@ struct ImageEncodeContext<'a> {
     detail: Option<ImageDetail>,
 }
 
+fn image_placeholder_block(blob_ref: &BlobRef, media_type: &str) -> Value {
+    json!({
+        "type": "input_text",
+        "text": format!("[image_ref: {media_type} {blob_ref}]"),
+    })
+}
+
 fn encode_image_ref(
     blob_ref: &BlobRef,
     media_type: &str,
     media_ctx: ImageEncodeContext<'_>,
-) -> Result<Value, AzureError> {
-    let placeholder = || {
-        json!({
-            "type": "input_text",
-            "text": format!("[image_ref: {media_type} {blob_ref}]"),
-        })
-    };
+) -> Result<Option<EncodedImageBlock>, AzureError> {
     let Some(resolver) = media_ctx.resolver else {
-        return Ok(placeholder());
+        return Ok(None);
     };
     match resolve_and_encode_image_ref(blob_ref, media_type, resolver, media_ctx.detail) {
-        Ok(encoded) => Ok(encoded.to_openai_responses_input_image_block()),
+        Ok(encoded) => Ok(Some(encoded)),
         Err(ImageEncodeError::DigestMismatch(mismatch)) => Err(AzureError::ImageEncode(
             ImageEncodeError::DigestMismatch(mismatch),
         )),
@@ -648,7 +649,7 @@ fn encode_image_ref(
             | ImageEncodeError::PayloadTooLarge { .. }
             | ImageEncodeError::UnsupportedMediaType { .. }
             | ImageEncodeError::NotContentAddressed { .. },
-        ) => Ok(placeholder()),
+        ) => Ok(None),
     }
 }
 
@@ -673,12 +674,12 @@ fn encode_tool_result_output(
                         blob_ref,
                         media_type,
                     } => {
-                        let encoded_block = encode_image_ref(blob_ref, media_type, media_ctx)?;
-                        if encoded_block.get("type").and_then(Value::as_str) == Some("input_image")
-                        {
+                        if let Some(encoded) = encode_image_ref(blob_ref, media_type, media_ctx)? {
                             resolved_any_image = true;
+                            parts.push(encoded.to_openai_responses_input_image_block());
+                        } else {
+                            parts.push(image_placeholder_block(blob_ref, media_type));
                         }
-                        parts.push(encoded_block);
                     }
                     ContentBlock::ArtifactRef {
                         blob_ref,
@@ -747,7 +748,14 @@ fn encode_message_slice(
                             blob_ref,
                             media_type,
                         } => {
-                            content_parts.push(encode_image_ref(blob_ref, media_type, media_ctx)?);
+                            let block_json =
+                                match encode_image_ref(blob_ref, media_type, media_ctx)? {
+                                    Some(encoded) => {
+                                        encoded.to_openai_responses_input_image_block()
+                                    }
+                                    None => image_placeholder_block(blob_ref, media_type),
+                                };
+                            content_parts.push(block_json);
                         }
                         ContentBlock::ArtifactRef {
                             blob_ref,

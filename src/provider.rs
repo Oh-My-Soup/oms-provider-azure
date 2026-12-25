@@ -38,7 +38,7 @@ use crate::{
         ContributionResolver, EncodeOptions, EncodedResponsesRequest, RequestReplayStrategy,
         effective_model, encode_azure_responses_request_with_options,
     },
-    error::{AzureError, ERROR_FORMAT, names_lost_response},
+    error::{AzureError, ERROR_FORMAT, classify_azure_stream_error, names_lost_response},
     parse::{ParseContext, parse_response_gated, race_receiver_closed},
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
 };
@@ -374,19 +374,19 @@ impl AzureOpenAiResponsesProvider {
 
             // Each case changes the next request so that the case cannot occur again,
             // and never replays after any observable assistant delta was already emitted (R9/R13).
-            if !attempt_err.emitted_any_delta
+            if !attempt_err.emitted_any_delta()
                 && encoded.strategy == RequestReplayStrategy::Continuation
-                && attempt_err.error.is_lost_response()
+                && attempt_err.error().is_lost_response()
             {
                 lost_response = true;
-            } else if !attempt_err.emitted_any_delta
+            } else if !attempt_err.emitted_any_delta()
                 && encoded.uses_encrypted_reasoning()
-                && attempt_err.error.is_rejected_reasoning()
+                && attempt_err.error().is_rejected_reasoning()
             {
                 omit_reasoning = true;
                 include_was_rejected = encoded.verbatim_input.is_empty();
             } else {
-                return Err(attempt_err.error);
+                return Err(attempt_err.into_error());
             }
         }
     }
@@ -401,14 +401,10 @@ impl AzureOpenAiResponsesProvider {
         event_tx: &mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, AttemptError> {
         if event_tx.is_closed() {
-            return Err(AttemptError {
-                error: AzureError::StreamReceiverClosed,
-                emitted_any_delta: false,
-            });
+            return Err(AttemptError::BeforeOutput(AzureError::StreamReceiverClosed));
         }
         let retry_policy = self.config.retry_policy;
         let cancel = CancelSignal::never();
-        let emitted_any_delta = AtomicBool::new(false);
 
         run_pre_delta_turn(
             &retry_policy,
@@ -417,23 +413,19 @@ impl AzureOpenAiResponsesProvider {
             &TokioRetrySleeper,
             event_tx,
             |retry_err| match retry_err {
-                PreDeltaRetryError::Cancelled => AttemptError {
-                    error: if event_tx.is_closed() {
+                PreDeltaRetryError::Cancelled => {
+                    AttemptError::BeforeOutput(if event_tx.is_closed() {
                         AzureError::StreamReceiverClosed
                     } else {
                         AzureError::Broker(SdkError::Cancelled(
                             "Azure OpenAI Responses request cancelled during retry backoff"
                                 .to_owned(),
                         ))
-                    },
-                    emitted_any_delta: emitted_any_delta.load(Ordering::Acquire),
-                },
+                    })
+                }
                 PreDeltaRetryError::Attempt(attempt_err) => attempt_err,
             },
-            |closed| AttemptError {
-                error: AzureError::from(closed),
-                emitted_any_delta: emitted_any_delta.load(Ordering::Acquire),
-            },
+            |closed| AttemptError::BeforeOutput(AzureError::from(closed)),
             |_attempt_num, _inner_ack| {
                 self.execute_single_attempt(
                     encoded,
@@ -442,17 +434,12 @@ impl AzureOpenAiResponsesProvider {
                     epochs,
                     event_tx,
                     ack_tracker.clone(),
-                    &emitted_any_delta,
                 )
             },
         )
         .await
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "single attempt forwards frozen plan, epochs, event sink, ack tracker, and delta latch"
-    )]
     async fn execute_single_attempt(
         &self,
         encoded: &EncodedResponsesRequest,
@@ -461,22 +448,17 @@ impl AzureOpenAiResponsesProvider {
         epochs: EpochSnapshot,
         event_tx: &mpsc::Sender<ProviderEvent>,
         ack_tracker: TurnAckTracker,
-        emitted_any_delta_flag: &AtomicBool,
     ) -> PreDeltaAttemptOutcome<PendingTurnCommit, AttemptError> {
         if event_tx.is_closed() {
-            return PreDeltaAttemptOutcome::FatalError(AttemptError {
-                error: AzureError::StreamReceiverClosed,
-                emitted_any_delta: false,
-            });
+            return PreDeltaAttemptOutcome::FatalError(AttemptError::BeforeOutput(
+                AzureError::StreamReceiverClosed,
+            ));
         }
 
         let http_req = match self.build_http_request_with_epochs(encoded, plan, epochs) {
             Ok(req) => req,
             Err(error) => {
-                return PreDeltaAttemptOutcome::FatalError(AttemptError {
-                    error,
-                    emitted_any_delta: false,
-                });
+                return PreDeltaAttemptOutcome::FatalError(AttemptError::BeforeOutput(error));
             }
         };
 
@@ -487,18 +469,14 @@ impl AzureOpenAiResponsesProvider {
                 Ok(Ok(resp)) => resp,
                 Ok(Err(sdk_err)) => {
                     if event_tx.is_closed() {
-                        return PreDeltaAttemptOutcome::FatalError(AttemptError {
-                            error: AzureError::StreamReceiverClosed,
-                            emitted_any_delta: false,
-                        });
+                        return PreDeltaAttemptOutcome::FatalError(AttemptError::BeforeOutput(
+                            AzureError::StreamReceiverClosed,
+                        ));
                     }
                     // Never retry TimedOut (the request may still be running on Azure); only retry
                     // pre-response ConnectionLost before any HTTP response headers arrive.
                     let is_retryable = is_retryable_sdk_error(&sdk_err);
-                    let error = AttemptError {
-                        error: AzureError::Broker(sdk_err),
-                        emitted_any_delta: false,
-                    };
+                    let error = AttemptError::BeforeOutput(AzureError::Broker(sdk_err));
                     return if is_retryable {
                         PreDeltaAttemptOutcome::RetryableError {
                             error,
@@ -510,20 +488,16 @@ impl AzureOpenAiResponsesProvider {
                     };
                 }
                 Err(error) => {
-                    return PreDeltaAttemptOutcome::FatalError(AttemptError {
-                        error,
-                        emitted_any_delta: false,
-                    });
+                    return PreDeltaAttemptOutcome::FatalError(AttemptError::BeforeOutput(error));
                 }
             };
 
         let status = stream_resp.status;
         if !(200..300).contains(&status) {
             if event_tx.is_closed() {
-                return PreDeltaAttemptOutcome::FatalError(AttemptError {
-                    error: AzureError::StreamReceiverClosed,
-                    emitted_any_delta: false,
-                });
+                return PreDeltaAttemptOutcome::FatalError(AttemptError::BeforeOutput(
+                    AzureError::StreamReceiverClosed,
+                ));
             }
             let classification =
                 classify_http_response(status, &stream_resp.headers, self.clock.now_unix_ms());
@@ -531,27 +505,22 @@ impl AzureOpenAiResponsesProvider {
             let error_bytes = match race_receiver_closed(body.read_error_body(), event_tx).await {
                 Ok(bytes) => bytes,
                 Err(error) => {
-                    return PreDeltaAttemptOutcome::FatalError(AttemptError {
-                        error,
-                        emitted_any_delta: false,
-                    });
+                    return PreDeltaAttemptOutcome::FatalError(AttemptError::BeforeOutput(error));
                 }
             };
             if event_tx.is_closed() {
-                return PreDeltaAttemptOutcome::FatalError(AttemptError {
-                    error: AzureError::StreamReceiverClosed,
-                    emitted_any_delta: false,
-                });
+                return PreDeltaAttemptOutcome::FatalError(AttemptError::BeforeOutput(
+                    AzureError::StreamReceiverClosed,
+                ));
             }
             let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&error_bytes);
-            let error = AttemptError {
-                error: AzureError::HttpStatus {
-                    status,
-                    provider_code,
-                    body_excerpt,
-                },
-                emitted_any_delta: false,
-            };
+            let error = AttemptError::BeforeOutput(AzureError::HttpStatus {
+                status,
+                provider_code,
+                body_excerpt,
+                retryable: classification.is_retryable(),
+                retry_after: classification.retry_after(),
+            });
             return match classification {
                 RetryableHttpOutcome::Retryable { retry_after, .. } => {
                     PreDeltaAttemptOutcome::RetryableError {
@@ -588,32 +557,26 @@ impl AzureOpenAiResponsesProvider {
         )
         .await;
         let emitted_any_delta = gate.emitted_any_delta();
-        if emitted_any_delta {
-            emitted_any_delta_flag.store(true, Ordering::Release);
-        }
 
         match parsed {
             Ok(result) => {
                 if event_tx.is_closed() {
-                    return PreDeltaAttemptOutcome::FatalError(AttemptError {
-                        error: AzureError::StreamReceiverClosed,
+                    return PreDeltaAttemptOutcome::FatalError(AttemptError::from_parts(
+                        AzureError::StreamReceiverClosed,
                         emitted_any_delta,
-                    });
+                    ));
                 }
                 classify_turn_completion(result, gate)
             }
             Err(error) => {
                 if event_tx.is_closed() {
-                    return PreDeltaAttemptOutcome::FatalError(AttemptError {
-                        error: AzureError::StreamReceiverClosed,
+                    return PreDeltaAttemptOutcome::FatalError(AttemptError::from_parts(
+                        AzureError::StreamReceiverClosed,
                         emitted_any_delta,
-                    });
+                    ));
                 }
                 let is_retryable = !emitted_any_delta && is_retryable_stream_error(&error);
-                let attempt_err = AttemptError {
-                    error,
-                    emitted_any_delta,
-                };
+                let attempt_err = AttemptError::from_parts(error, emitted_any_delta);
                 if is_retryable {
                     PreDeltaAttemptOutcome::RetryableError {
                         error: attempt_err,
@@ -628,24 +591,53 @@ impl AzureOpenAiResponsesProvider {
     }
 }
 
-struct AttemptError {
-    error: AzureError,
-    emitted_any_delta: bool,
+enum AttemptError {
+    BeforeOutput(AzureError),
+    AfterOutput(AzureError),
+}
+
+impl AttemptError {
+    const fn from_parts(error: AzureError, emitted_any_delta: bool) -> Self {
+        if emitted_any_delta {
+            Self::AfterOutput(error)
+        } else {
+            Self::BeforeOutput(error)
+        }
+    }
+
+    const fn emitted_any_delta(&self) -> bool {
+        matches!(self, Self::AfterOutput(_))
+    }
+
+    const fn error(&self) -> &AzureError {
+        match self {
+            Self::BeforeOutput(error) | Self::AfterOutput(error) => error,
+        }
+    }
+
+    fn into_error(self) -> AzureError {
+        match self {
+            Self::BeforeOutput(error) | Self::AfterOutput(error) => error,
+        }
+    }
 }
 
 fn is_retryable_stream_error(error: &AzureError) -> bool {
     match error {
-        AzureError::ProviderResponseFailed {
-            code: Some(code), ..
-        } => {
-            code.eq_ignore_ascii_case("server_error")
-                || code.eq_ignore_ascii_case("rate_limit_exceeded")
-                || code.eq_ignore_ascii_case("too_many_requests")
-                || code.eq_ignore_ascii_case("overloaded")
-                || code.eq_ignore_ascii_case("overloaded_error")
-                || code.eq_ignore_ascii_case("service_unavailable")
+        AzureError::ProviderResponseFailed { code, .. } => {
+            classify_azure_stream_error(code.as_deref()).1
         }
-        _ => false,
+        AzureError::MalformedNativeCorrelation { .. }
+        | AzureError::IdOverflow(_)
+        | AzureError::InvalidConfig(_)
+        | AzureError::HttpStatus { .. }
+        | AzureError::MalformedResponse(_)
+        | AzureError::Json(_)
+        | AzureError::UnresolvedContribution(_)
+        | AzureError::ImageEncode(_)
+        | AzureError::StreamReceiverClosed
+        | AzureError::Contract(_)
+        | AzureError::Broker(_) => false,
     }
 }
 
