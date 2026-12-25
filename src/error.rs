@@ -295,6 +295,12 @@ pub(crate) fn classify_azure_stream_error(code: Option<&str>) -> (u16, bool) {
     }
 }
 
+/// Whether the body of an HTTP error names a reason that no retry can fix: a context overflow or an
+/// exhausted quota.
+pub(crate) fn is_final_http_error(status: u16, code: Option<&str>, message: &str) -> bool {
+    code == Some("insufficient_quota") || is_azure_context_overflow(status, code, message)
+}
+
 /// Detect Azure `OpenAI` Responses context-window overflow rejections without misclassifying rate
 /// limits or token-per-minute quota errors.
 fn is_azure_context_overflow(status: u16, code: Option<&str>, message: &str) -> bool {
