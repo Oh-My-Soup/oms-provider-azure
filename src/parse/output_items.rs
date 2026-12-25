@@ -506,7 +506,12 @@ pub(super) async fn ingest_response_object(
     }
     ensure_acknowledged(acc, ctx, sink).await?;
 
-    if let Some(status) = response.get("status").and_then(Value::as_str) {
+    if let Some(status) = response
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         acc.status = Some(status.to_owned());
         if status == "failed" {
             let (code, message) = ERROR_FORMAT
@@ -518,6 +523,8 @@ pub(super) async fn ingest_response_object(
     if let Some(reason) = response
         .pointer("/incomplete_details/reason")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
     {
         acc.incomplete_reason = Some(reason.to_owned());
     }

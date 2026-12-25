@@ -739,7 +739,7 @@ async fn process_sse_frame(
             }
         }
 
-        "response.completed" | "response.incomplete" => {
+        "response.completed" | "response.incomplete" | "response.cancelled" => {
             if let Some((active_idx, tail)) = guards.flush_active_healer()? {
                 apply_healed_chunk(active_idx, None, tail, acc, sink).await?;
             }
@@ -759,6 +759,8 @@ async fn process_sse_frame(
             .await?;
             if event_type == "response.incomplete" {
                 acc.status.get_or_insert_with(|| "incomplete".to_owned());
+            } else if event_type == "response.cancelled" {
+                acc.status = Some("cancelled".to_owned());
             }
             return Ok(true);
         }
