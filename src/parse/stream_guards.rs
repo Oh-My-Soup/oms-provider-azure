@@ -4,6 +4,7 @@
 
 use std::{collections::HashSet, fmt, sync::Arc};
 
+use oms_contracts::ProviderItemId;
 use oms_provider_support::{
     DsmlHealMode, StreamHealChunk, StreamHealConfig, StreamMarkupHealer, ThinkingLoopConfig,
     ThinkingLoopDetection, ThinkingLoopDetector, ThinkingLoopKind, strip_dsml_argument_leak,
@@ -337,7 +338,9 @@ impl ActiveStreamGuards {
     ) -> Result<(), AzureError> {
         if item_type == "message" && self.has_healer() {
             let raw_text = match acc.items.get(&output_index) {
-                Some(super::accumulator::OutputItemState::Text { text }) if !text.is_empty() => {
+                Some(super::accumulator::OutputItemState::Text { text, .. })
+                    if !text.is_empty() =>
+                {
                     Some(text.clone())
                 }
                 _ => None,
@@ -356,7 +359,7 @@ impl ActiveStreamGuards {
                         .await?;
                     }
                 }
-                if let Some(super::accumulator::OutputItemState::Text { text }) =
+                if let Some(super::accumulator::OutputItemState::Text { text, .. }) =
                     acc.items.get_mut(&output_index)
                 {
                     *text = healed.text_delta;
@@ -383,7 +386,7 @@ impl ActiveStreamGuards {
         &mut self,
         acc: &mut super::accumulator::StreamAccumulator,
         output_index: usize,
-        item_id: Option<&str>,
+        item_id: Option<&ProviderItemId>,
         sink: &mut super::gate::EventSink<'_, '_>,
     ) -> Result<(), AzureError> {
         if let Some(tail) = self.flush_healer_for_item(output_index)? {

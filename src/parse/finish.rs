@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use oms_contracts::{
     ContentBlock, Continuation, ExecutionOwner, LogicalCallId, ModuleId,
     PROVIDER_ATTACHMENT_VERSION, ProviderCallId, ProviderEvent, ProviderFinishReason,
-    ProviderItemId, ProviderTurnResult, ReplayAttachment, ReplayMode, ToolCallSpec,
+    ProviderTurnResult, ReplayAttachment, ReplayMode, ToolCallSpec,
 };
 use oms_provider_support::{
     NativeCall, NativeCallIdFault, check_native_call_ids, store_verified_payload,
@@ -117,7 +117,7 @@ pub(super) async fn finalize_turn(
         let mut assistant_content: Vec<ContentBlock> = Vec::new();
         for item_state in acc.items.into_values() {
             match item_state {
-                OutputItemState::Text { text } if !text.is_empty() => {
+                OutputItemState::Text { text, .. } if !text.is_empty() => {
                     assistant_content.push(ContentBlock::Text { text });
                 }
                 OutputItemState::Reasoning {
@@ -172,7 +172,7 @@ pub(super) async fn finalize_turn(
 
     for (output_index, item_state) in acc.items {
         match item_state {
-            OutputItemState::Text { text } => {
+            OutputItemState::Text { text, .. } => {
                 if let Some(healed_reasoning) = acc.healed_reasoning_for_text.remove(&output_index)
                 {
                     if !healed_reasoning.is_empty() {
@@ -190,6 +190,7 @@ pub(super) async fn finalize_turn(
                 text,
                 signature,
                 signed_item,
+                ..
             } => {
                 signed_items.extend(signed_item);
                 if !text.is_empty() || signature.is_some() {
@@ -222,16 +223,6 @@ pub(super) async fn finalize_turn(
                     )
                 })?;
 
-                let provider_item_id = match fc
-                    .raw_item_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                {
-                    Some(raw) => Some(ProviderItemId::new(raw)?),
-                    None => None,
-                };
-
                 let raw_args = fc.arguments();
                 let mut arguments_json: Value = if raw_args.is_empty() {
                     json!({})
@@ -256,7 +247,7 @@ pub(super) async fn finalize_turn(
                 let spec = ToolCallSpec {
                     logical_call_id: fc.logical_call_id,
                     provider_call_id: Some(provider_call_id),
-                    provider_item_id,
+                    provider_item_id: fc.provider_item_id,
                     execution_owner: ExecutionOwner::Host,
                     tool_name: fc.tool_name,
                     arguments_json,
@@ -271,18 +262,10 @@ pub(super) async fn finalize_turn(
                 tool_name,
                 arguments_json,
             } => {
-                let item_id = match provider_item_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                {
-                    Some(raw) => Some(ProviderItemId::new(raw)?),
-                    None => None,
-                };
                 let spec = ToolCallSpec {
                     logical_call_id,
                     provider_call_id: None,
-                    provider_item_id: item_id,
+                    provider_item_id,
                     execution_owner: ExecutionOwner::Provider,
                     tool_name,
                     arguments_json,

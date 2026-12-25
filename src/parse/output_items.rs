@@ -3,12 +3,12 @@
 
 use std::collections::HashSet;
 
-use oms_contracts::{ProviderEvent, TokenUsage};
+use oms_contracts::{ProviderEvent, ProviderItemId, TokenUsage};
 use serde_json::Value;
 
 use super::{
     ParseContext,
-    accumulator::{OutputItemState, PendingFunctionCall, StreamAccumulator, non_empty_id},
+    accumulator::{OutputItemState, PendingFunctionCall, StreamAccumulator, parse_item_id},
     finish::{aborted_responses_finish_reason, malformed_correlation},
     gate::{EventSink, ensure_acknowledged, send_event},
     stream_guards::ActiveStreamGuards,
@@ -18,6 +18,20 @@ use crate::{
     error::{AzureError, ERROR_FORMAT, MalformedCorrelationKind},
     replay::response_output_items,
 };
+
+fn is_supported_output_item_type(item_type: &str) -> bool {
+    matches!(
+        item_type,
+        "function_call"
+            | "message"
+            | "reasoning"
+            | "web_search_call"
+            | "file_search_call"
+            | "code_interpreter_call"
+            | "computer_call"
+            | "image_generation_call"
+    )
+}
 
 /// The item itself when it is a reasoning item.
 pub(super) fn reasoning_item(item: &Value) -> Option<&Value> {
@@ -213,25 +227,32 @@ pub(super) async fn ingest_response_object(
                 Vec::new()
             };
         let preexisting_indices: HashSet<usize> = acc.items.keys().copied().collect();
+        let mut parsed_item_ids: Vec<Option<ProviderItemId>> = Vec::with_capacity(output_arr.len());
+        for item in output_arr {
+            parsed_item_ids.push(parse_item_id(item.get("id").and_then(Value::as_str))?);
+        }
         // Streamed items that an item of this response names by its ID.
         let known_indices: HashSet<usize> = output_arr
             .iter()
-            .filter_map(|item| item.get("id").and_then(Value::as_str))
-            .filter_map(|id| acc.item_id_to_index.get(id.trim()).copied())
+            .zip(&parsed_item_ids)
+            .filter_map(|(item, item_id)| {
+                let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+                let id = item_id.as_ref()?;
+                let known_idx = acc.item_id_to_index.get(id).copied()?;
+                acc.items
+                    .get(&known_idx)
+                    .is_none_or(|state| state.matches_type(item_type))
+                    .then_some(known_idx)
+            })
             .collect();
         let mut claimed_indices: HashSet<usize> = HashSet::new();
 
-        for (idx, item) in output_arr.iter().enumerate() {
+        for (idx, (item, item_id_opt)) in output_arr.iter().zip(&parsed_item_ids).enumerate() {
             let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
             if is_aborted && !matches!(item_type, "message" | "reasoning") {
                 continue;
             }
 
-            let item_id_opt = item
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|text| !text.is_empty());
             let call_id_opt = item
                 .get("call_id")
                 .and_then(Value::as_str)
@@ -239,9 +260,15 @@ pub(super) async fn ingest_response_object(
                 .filter(|text| !text.is_empty());
 
             let target_idx = if let Some(existing_idx) = item_id_opt
+                .as_ref()
                 .and_then(|id| acc.item_id_to_index.get(id).copied())
-                .filter(|existing_idx| !claimed_indices.contains(existing_idx))
-            {
+                .filter(|existing_idx| {
+                    !claimed_indices.contains(existing_idx)
+                        && acc
+                            .items
+                            .get(existing_idx)
+                            .is_none_or(|state| state.matches_type(item_type))
+                }) {
                 existing_idx
             } else if let Some(matched_idx) =
                 match_streamed_item(acc, idx, item_type, call_id_opt, |streamed_idx| {
@@ -257,51 +284,63 @@ pub(super) async fn ingest_response_object(
                 acc.next_free_index()?
             };
 
-            claimed_indices.insert(target_idx);
             let existed_before = acc.items.contains_key(&target_idx);
 
             if is_aborted {
                 // Aborted/cancelled responses must not emit `TextDelta`/`ReasoningDelta` or run
                 // `ThinkingLoopDetector`/`StreamMarkupHealer`, while preserving any partial text
                 // already collected.
-                ingest_output_item(acc, target_idx, item, id_alloc, true)?;
+                if let Some(stored_idx) =
+                    ingest_output_item(acc, target_idx, item_id_opt.as_ref(), item, id_alloc, true)?
+                {
+                    claimed_indices.insert(stored_idx);
+                }
                 continue;
             }
 
-            if item_type == "message"
+            let stored_idx = if item_type == "message"
                 && guards.has_healer()
                 && guards.was_text_item_healed(target_idx)
             {
                 guards
-                    .flush_healed_item_into_sink(acc, target_idx, item_id_opt, sink)
+                    .flush_healed_item_into_sink(acc, target_idx, item_id_opt.as_ref(), sink)
                     .await?;
-                acc.close_healed_text_item(target_idx, item_id_opt);
-            } else {
-                ingest_output_item(acc, target_idx, item, id_alloc, true)?;
+                acc.close_healed_text_item(target_idx, item_id_opt.as_ref());
+                claimed_indices.insert(target_idx);
+                Some(target_idx)
+            } else if let Some(stored_idx) =
+                ingest_output_item(acc, target_idx, item_id_opt.as_ref(), item, id_alloc, true)?
+            {
+                claimed_indices.insert(stored_idx);
                 if let Some(item_json) = item_texts.get(idx) {
-                    acc.keep_signed_item(target_idx, item_json);
+                    acc.keep_signed_item(stored_idx, item_json);
                 }
                 guards
                     .finalize_ingested_item(
                         acc,
                         item_type,
-                        target_idx,
-                        emit_text_deltas && !existed_before,
+                        stored_idx,
+                        emit_text_deltas && (!existed_before || stored_idx != target_idx),
                         sink,
                     )
                     .await?;
-            }
+                Some(stored_idx)
+            } else {
+                None
+            };
 
-            if emit_text_deltas && !existed_before {
-                if let Some(OutputItemState::Text { text }) = acc.items.get(&target_idx) {
-                    if !text.is_empty() {
-                        send_event(
-                            sink,
-                            ProviderEvent::TextDelta {
-                                delta: text.clone(),
-                            },
-                        )
-                        .await?;
+            if let Some(stored_idx) = stored_idx {
+                if emit_text_deltas && (!existed_before || stored_idx != target_idx) {
+                    if let Some(OutputItemState::Text { text, .. }) = acc.items.get(&stored_idx) {
+                        if !text.is_empty() {
+                            send_event(
+                                sink,
+                                ProviderEvent::TextDelta {
+                                    delta: text.clone(),
+                                },
+                            )
+                            .await?;
+                        }
                     }
                 }
             }
@@ -314,19 +353,20 @@ pub(super) async fn ingest_response_object(
 pub(super) fn ingest_output_item(
     acc: &mut StreamAccumulator,
     output_index: usize,
+    item_id: Option<&ProviderItemId>,
     item: &Value,
     id_alloc: &LogicalCallIdAllocator,
     is_final: bool,
-) -> Result<(), AzureError> {
+) -> Result<Option<usize>, AzureError> {
     let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-    let raw_item_id = item
-        .get("id")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
+    if !is_supported_output_item_type(item_type) {
+        return Ok(None);
+    }
+
+    let target_index = acc.resolve_ingest_index(output_index, item_id, item_type)?;
 
     match item_type {
         "function_call" => {
-            acc.set_item_id(raw_item_id.as_deref(), output_index);
             let raw_call_id = item
                 .get("call_id")
                 .and_then(Value::as_str)
@@ -342,7 +382,7 @@ pub(super) fn ingest_output_item(
                 .and_then(Value::as_str)
                 .filter(|args| !args.is_empty());
 
-            if let Some(OutputItemState::FunctionCall(existing)) = acc.items.get_mut(&output_index)
+            if let Some(OutputItemState::FunctionCall(existing)) = acc.items.get_mut(&target_index)
             {
                 let existing_call_id = existing
                     .raw_call_id
@@ -360,7 +400,7 @@ pub(super) fn ingest_output_item(
                             vec![existing.logical_call_id],
                             Some(inc),
                             &format!(
-                                "output_index {output_index} ({}) supplied conflicting native call_id `{inc}` (previously `{ex}`); batch rejected before execution",
+                                "output_index {target_index} ({}) supplied conflicting native call_id `{inc}` (previously `{ex}`); batch rejected before execution",
                                 existing.logical_call_id
                             ),
                         ));
@@ -370,16 +410,8 @@ pub(super) fn ingest_output_item(
                     }
                     _ => {}
                 }
-                if existing
-                    .raw_item_id
-                    .as_deref()
-                    .unwrap_or("")
-                    .trim()
-                    .is_empty()
-                {
-                    if let Some(iid) = raw_item_id {
-                        existing.raw_item_id = Some(iid);
-                    }
+                if existing.provider_item_id.is_none() {
+                    existing.provider_item_id = item_id.cloned();
                 }
                 if existing.tool_name.is_empty() && !tool_name.is_empty() {
                     existing.tool_name = tool_name;
@@ -395,14 +427,12 @@ pub(super) fn ingest_output_item(
                 }
             } else {
                 let logical_call_id = id_alloc.allocate()?;
-                acc.open_text.mark_closed(output_index);
-                acc.open_reasoning.mark_closed(output_index);
                 acc.items.insert(
-                    output_index,
+                    target_index,
                     OutputItemState::FunctionCall(PendingFunctionCall {
                         logical_call_id,
                         raw_call_id,
-                        raw_item_id,
+                        provider_item_id: item_id.cloned(),
                         tool_name,
                         arguments_buf: if is_final {
                             String::new()
@@ -422,7 +452,7 @@ pub(super) fn ingest_output_item(
         "message" => {
             if let Some(refusal) = extract_message_refusal(item) {
                 acc.record_refusal_text(refusal.text.as_deref());
-                return Ok(());
+                return Ok(None);
             }
             let mut extracted_text = String::new();
             if let Some(content_arr) = item.get("content").and_then(Value::as_array) {
@@ -437,33 +467,24 @@ pub(super) fn ingest_output_item(
                     }
                 }
             }
-            let has_id = non_empty_id(raw_item_id.as_deref()).is_some();
-            let matched = match acc.items.entry(output_index) {
+            match acc.items.entry(target_index) {
                 std::collections::btree_map::Entry::Occupied(mut occ) => {
-                    if let OutputItemState::Text { text } = occ.get_mut() {
+                    if let OutputItemState::Text { text, closed, .. } = occ.get_mut() {
                         if text.is_empty() && !extracted_text.is_empty() {
                             *text = extracted_text;
                         }
                         if is_final {
-                            acc.open_text.mark_closed(output_index);
+                            *closed = true;
                         }
-                        true
-                    } else {
-                        false
                     }
                 }
                 std::collections::btree_map::Entry::Vacant(vac) => {
                     vac.insert(OutputItemState::Text {
                         text: extracted_text,
+                        has_id: item_id.is_some(),
+                        closed: is_final,
                     });
-                    if !is_final {
-                        acc.open_text.open_new(output_index, has_id);
-                    }
-                    true
                 }
-            };
-            if matched {
-                acc.set_item_id(raw_item_id.as_deref(), output_index);
             }
         }
 
@@ -484,12 +505,12 @@ pub(super) fn ingest_output_item(
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
 
-            let has_id = non_empty_id(raw_item_id.as_deref()).is_some();
-            let matched = match acc.items.entry(output_index) {
+            match acc.items.entry(target_index) {
                 std::collections::btree_map::Entry::Occupied(mut occ) => {
                     if let OutputItemState::Reasoning {
                         text,
                         signature: existing_sig,
+                        closed,
                         ..
                     } = occ.get_mut()
                     {
@@ -500,11 +521,8 @@ pub(super) fn ingest_output_item(
                             *existing_sig = signature;
                         }
                         if is_final {
-                            acc.open_reasoning.mark_closed(output_index);
+                            *closed = true;
                         }
-                        true
-                    } else {
-                        false
                     }
                 }
                 std::collections::btree_map::Entry::Vacant(vac) => {
@@ -512,15 +530,10 @@ pub(super) fn ingest_output_item(
                         text: reasoning_text,
                         signature,
                         signed_item: None,
+                        has_id: item_id.is_some(),
+                        closed: is_final,
                     });
-                    if !is_final {
-                        acc.open_reasoning.open_new(output_index, has_id);
-                    }
-                    true
                 }
-            };
-            if matched {
-                acc.set_item_id(raw_item_id.as_deref(), output_index);
             }
         }
 
@@ -528,54 +541,40 @@ pub(super) fn ingest_output_item(
         | "file_search_call"
         | "code_interpreter_call"
         | "computer_call"
-        | "image_generation_call" => {
-            let matched = match acc.items.entry(output_index) {
-                std::collections::btree_map::Entry::Occupied(mut occ) => {
-                    // The same item again, now with its id or its final fields.
-                    if let OutputItemState::ProviderCall {
-                        provider_item_id,
-                        tool_name,
-                        arguments_json,
-                        ..
-                    } = occ.get_mut()
-                    {
-                        if tool_name == item_type {
-                            if provider_item_id
-                                .as_deref()
-                                .map(str::trim)
-                                .is_none_or(str::is_empty)
-                            {
-                                provider_item_id.clone_from(&raw_item_id);
-                            }
-                            *arguments_json = item.clone();
-                            true
-                        } else {
-                            false
+        | "image_generation_call" => match acc.items.entry(target_index) {
+            std::collections::btree_map::Entry::Occupied(mut occ) => {
+                // The same item again, now with its id or its final fields.
+                if let OutputItemState::ProviderCall {
+                    provider_item_id,
+                    tool_name,
+                    arguments_json,
+                    ..
+                } = occ.get_mut()
+                {
+                    if tool_name == item_type {
+                        if provider_item_id.is_none() {
+                            *provider_item_id = item_id.cloned();
                         }
-                    } else {
-                        false
+                        *arguments_json = item.clone();
                     }
                 }
-                std::collections::btree_map::Entry::Vacant(vac) => {
-                    let logical_call_id = id_alloc.allocate()?;
-                    vac.insert(OutputItemState::ProviderCall {
-                        logical_call_id,
-                        provider_item_id: raw_item_id.clone(),
-                        tool_name: item_type.to_owned(),
-                        arguments_json: item.clone(),
-                    });
-                    true
-                }
-            };
-            if matched {
-                acc.set_item_id(raw_item_id.as_deref(), output_index);
             }
-        }
+            std::collections::btree_map::Entry::Vacant(vac) => {
+                let logical_call_id = id_alloc.allocate()?;
+                vac.insert(OutputItemState::ProviderCall {
+                    logical_call_id,
+                    provider_item_id: item_id.cloned(),
+                    tool_name: item_type.to_owned(),
+                    arguments_json: item.clone(),
+                });
+            }
+        },
 
-        _ => {}
+        _ => return Ok(None),
     }
 
-    Ok(())
+    acc.record_item_id(item_id, target_index);
+    Ok(Some(target_index))
 }
 
 /// Find the streamed item that an item of the complete response repeats, when its ID is not known.
@@ -604,12 +603,7 @@ fn match_streamed_item(
         }
     }
 
-    let is_same_kind = match acc.items.get(&idx)? {
-        OutputItemState::Text { .. } => item_type == "message",
-        OutputItemState::Reasoning { .. } => item_type == "reasoning",
-        OutputItemState::FunctionCall(_) => item_type == "function_call",
-        OutputItemState::ProviderCall { tool_name, .. } => tool_name == item_type,
-    };
+    let is_same_kind = acc.items.get(&idx)?.matches_type(item_type);
     (is_same_kind && is_unmatched(idx)).then_some(idx)
 }
 

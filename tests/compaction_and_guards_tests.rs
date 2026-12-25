@@ -2367,3 +2367,205 @@ fn parallel_tool_results_preserve_canonical_call_order_across_turn_local_split()
         .collect();
     assert_eq!(compact_outputs, vec!["call_A", "call_B"]);
 }
+
+#[tokio::test]
+async fn colliding_output_index_with_stream_guards_heals_text_and_detects_reasoning_loops() {
+    let cfg = sample_config();
+    let ctx = ParseContext {
+        connection_epoch: oms_contracts::ConnectionEpoch::initial(),
+        turn_id: TurnId::new(30),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"colliding-guards"),
+        compatibility_key: cfg.compatibility_key(),
+        delivered_injection_ids: BTreeSet::default(),
+        now_unix_ms: 1_700_950_000_000,
+        continuation_ttl_ms: None,
+    };
+
+    // 1. StreamMarkupHealer heals streamed text deltas that collide on `output_index: 0` with an
+    //    existing reasoning item and does not re-ingest raw `<think>` markup on `response.completed`.
+    let colliding_healed_sse = [
+        sse_frame(&json!({
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": { "type": "reasoning", "id": "rs_0", "summary": [{ "text": "Native plan" }] }
+        })),
+        sse_frame(&json!({
+            "type": "response.output_text.delta",
+            "output_index": 0,
+            "item_id": "msg_collide",
+            "delta": "<think>healed thought</think>Hello"
+        })),
+        sse_frame(&json!({
+            "type": "response.output_text.delta",
+            "output_index": 0,
+            "item_id": "msg_collide",
+            "delta": " world"
+        })),
+        sse_frame(&json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_collide_heal",
+                "status": "completed",
+                "output": [
+                    { "type": "reasoning", "id": "rs_0", "summary": [{ "text": "Native plan" }] },
+                    {
+                        "type": "message",
+                        "id": "msg_collide",
+                        "content": [{ "type": "output_text", "text": "<think>healed thought</think>Hello world" }]
+                    }
+                ]
+            }
+        })),
+    ]
+    .concat();
+    let (tx1, rx1) = mpsc::channel(32);
+    let res1 = parse_responses_chunks_with_guards(
+        [colliding_healed_sse.as_bytes()],
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        &tx1,
+        &AzureStreamGuards::standard(),
+    )
+    .await
+    .expect("colliding healed deltas must preserve both reasoning and healed text");
+    drop(tx1);
+    let events1 = drain_events(rx1).await;
+    assert_eq!(
+        res1.assistant_content,
+        vec![
+            ContentBlock::Reasoning {
+                text: "Native plan".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Reasoning {
+                text: "healed thought".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "Hello world".to_owned(),
+            },
+        ]
+    );
+    assert!(events1.contains(&ProviderEvent::ReasoningDelta {
+        delta: "healed thought".to_owned(),
+    }));
+    assert!(events1.contains(&ProviderEvent::TextDelta {
+        delta: "Hello".to_owned(),
+    }));
+    assert!(events1.contains(&ProviderEvent::TextDelta {
+        delta: " world".to_owned(),
+    }));
+
+    // 2. Colliding `output_text.done` (without deltas) with StreamMarkupHealer heals cleanly.
+    let colliding_done_sse = [
+        sse_frame(&json!({
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": { "type": "reasoning", "id": "rs_0", "summary": [{ "text": "Plan" }] }
+        })),
+        sse_frame(&json!({
+            "type": "response.output_text.done",
+            "output_index": 0,
+            "item_id": "msg_done_collide",
+            "text": "<think>hidden</think>Done answer"
+        })),
+        sse_frame(&json!({
+            "type": "response.completed",
+            "response": { "id": "resp_collide_done", "status": "completed" }
+        })),
+    ]
+    .concat();
+    let (tx2, _rx2) = mpsc::channel(32);
+    let res2 = parse_responses_chunks_with_guards(
+        [colliding_done_sse.as_bytes()],
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        &tx2,
+        &AzureStreamGuards::standard(),
+    )
+    .await
+    .expect("colliding output_text.done with healer must succeed");
+    assert_eq!(
+        res2.assistant_content,
+        vec![
+            ContentBlock::Reasoning {
+                text: "Plan".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Reasoning {
+                text: "hidden".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "Done answer".to_owned(),
+            },
+        ]
+    );
+
+    // 3. Colliding reasoning delta on a message-occupied `output_index: 0` still feeds
+    //    ThinkingLoopDetector and fails closed on a degenerate loop.
+    let repeating_unit = "Wait let me re-verify the exact same invariant again. ";
+    let mut colliding_loop_sse = sse_frame(&json!({
+        "type": "response.output_item.added",
+        "output_index": 0,
+        "item": {
+            "type": "message",
+            "id": "msg_0",
+            "content": [{ "type": "output_text", "text": "Hi" }]
+        }
+    }));
+    for _ in 0..10 {
+        colliding_loop_sse.push_str(&sse_frame(&json!({
+            "type": "response.reasoning_summary_text.delta",
+            "output_index": 0,
+            "item_id": "rs_loop",
+            "delta": repeating_unit
+        })));
+    }
+    colliding_loop_sse.push_str(&sse_frame(&json!({
+        "type": "response.completed",
+        "response": { "id": "resp_collide_loop", "status": "completed" }
+    })));
+    let (tx3, _rx3) = mpsc::channel(32);
+    let err3 = parse_responses_chunks_with_guards(
+        [colliding_loop_sse.as_bytes()],
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        &tx3,
+        &AzureStreamGuards::standard(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err3.is_thinking_loop(),
+        "expected ThinkingLoopDetected on colliding reasoning delta, got {err3:?}"
+    );
+
+    // 4. Overlong `item_id` fails closed with `AzureError::Contract` even with stream guards armed.
+    let bad_id = "x".repeat(300);
+    let invalid_id_sse = [
+        sse_frame(&json!({
+            "type": "response.output_text.delta",
+            "output_index": 0,
+            "item_id": bad_id,
+            "delta": "Hello"
+        })),
+        sse_frame(&json!({
+            "type": "response.completed",
+            "response": { "id": "resp_bad_id", "status": "completed" }
+        })),
+    ]
+    .concat();
+    let (tx4, _rx4) = mpsc::channel(32);
+    let err4 = parse_responses_chunks_with_guards(
+        [invalid_id_sse.as_bytes()],
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        &tx4,
+        &AzureStreamGuards::standard(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err4, AzureError::Contract(_)));
+}
