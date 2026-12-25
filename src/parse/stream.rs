@@ -397,11 +397,13 @@ async fn process_sse_frame(
             }
         }
 
-        "response.completed" | "response.incomplete" => {
+        "response.completed" | "response.incomplete" | "response.cancelled" => {
             let response = payload.get("response").unwrap_or(&payload);
             ingest_response_object(acc, response, trimmed, ctx, id_alloc, event_tx, false).await?;
             if event_type == "response.incomplete" {
                 acc.status.get_or_insert_with(|| "incomplete".to_owned());
+            } else if event_type == "response.cancelled" {
+                acc.status = Some("cancelled".to_owned());
             }
             return Ok(true);
         }
