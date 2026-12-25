@@ -1,479 +1,94 @@
-//! Output items of a response: the state collected from stream events and from the complete
-//! response object.
+//! Output item ingestion for Azure `OpenAI` Responses stream events and complete response
+//! objects, including pre-emission refusal/content-filter/cancellation isolation.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::HashSet;
 
-use oms_contracts::{LogicalCallId, ProviderEvent, TokenUsage};
+use oms_contracts::{ProviderEvent, TokenUsage};
 use serde_json::Value;
 
 use super::{
     ParseContext,
-    finish::malformed_correlation,
-    stream::{EventSink, ensure_acknowledged, send_event},
+    accumulator::{OutputItemState, PendingFunctionCall, StreamAccumulator, non_empty_id},
+    finish::{aborted_responses_finish_reason, malformed_correlation},
+    gate::{EventSink, ensure_acknowledged, send_event},
     stream_guards::ActiveStreamGuards,
 };
 use crate::{
     config::LogicalCallIdAllocator,
     error::{AzureError, ERROR_FORMAT, MalformedCorrelationKind},
-    replay::{encrypted_content, response_output_items},
+    replay::response_output_items,
 };
-
-#[derive(Debug, Clone)]
-pub(super) enum OutputItemState {
-    Text {
-        text: String,
-    },
-    Reasoning {
-        text: String,
-        signature: Option<String>,
-        /// Exact JSON text of the complete item, when it has encrypted content.
-        signed_item: Option<String>,
-    },
-    FunctionCall(PendingFunctionCall),
-    ProviderCall {
-        logical_call_id: LogicalCallId,
-        provider_item_id: Option<String>,
-        tool_name: String,
-        arguments_json: Value,
-    },
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct PendingFunctionCall {
-    pub(super) logical_call_id: LogicalCallId,
-    pub(super) raw_call_id: Option<String>,
-    pub(super) raw_item_id: Option<String>,
-    pub(super) tool_name: String,
-    pub(super) arguments_buf: String,
-    pub(super) final_arguments: Option<String>,
-}
-
-impl PendingFunctionCall {
-    /// JSON text of the arguments: the complete ones, or else the parts that arrived.
-    pub(super) fn arguments(&self) -> &str {
-        self.final_arguments
-            .as_deref()
-            .unwrap_or(&self.arguments_buf)
-            .trim()
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum StreamedTextKind {
-    Text,
-    Reasoning,
-}
-
-#[derive(Debug, Default)]
-struct OpenItems {
-    /// Indices of open items of one kind.
-    all: BTreeSet<usize>,
-    /// Subset of `all` that do not have an `item_id` yet.
-    without_id: BTreeSet<usize>,
-}
-
-impl OpenItems {
-    fn open_new(&mut self, index: usize, has_id: bool) {
-        self.all.insert(index);
-        if !has_id {
-            self.without_id.insert(index);
-        }
-    }
-
-    fn mark_identified(&mut self, index: usize) {
-        self.without_id.remove(&index);
-    }
-
-    fn mark_closed(&mut self, index: usize) {
-        self.all.remove(&index);
-        self.without_id.remove(&index);
-    }
-
-    fn last_open(&self) -> Option<usize> {
-        self.all.last().copied()
-    }
-
-    fn last_open_without_id(&self) -> Option<usize> {
-        self.without_id.last().copied()
-    }
-}
-
-fn non_empty_id(item_id: Option<&str>) -> Option<&str> {
-    item_id.map(str::trim).filter(|id| !id.is_empty())
-}
-
-#[derive(Debug, Default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent stream progress flags, not states of one machine"
-)]
-pub(super) struct StreamAccumulator {
-    pub(super) acknowledged: bool,
-    pub(super) response_id: Option<String>,
-    pub(super) status: Option<String>,
-    pub(super) incomplete_reason: Option<String>,
-    pub(super) usage: Option<TokenUsage>,
-    pub(super) items: BTreeMap<usize, OutputItemState>,
-    pub(super) healed_reasoning_for_text: BTreeMap<usize, String>,
-    pub(super) item_id_to_index: HashMap<String, usize>,
-    open_text: OpenItems,
-    open_reasoning: OpenItems,
-    pub(super) refusal_buf: String,
-    pub(super) had_refusal: bool,
-    pub(super) refusal_emitted: bool,
-    pub(super) seen_any_event: bool,
-    /// The stream ended with `[DONE]`, without an event that has the complete response.
-    pub(super) lacks_final_response: bool,
-    /// The server did not store the response, so no request can continue it.
-    pub(super) is_unstored: bool,
-}
-
-impl StreamAccumulator {
-    pub(super) fn next_free_index(&self) -> Result<usize, AzureError> {
-        self.items.keys().next_back().map_or(Ok(0), |last| {
-            last.checked_add(1).ok_or_else(|| {
-                AzureError::MalformedResponse(format!("no item index is left after {last}"))
-            })
-        })
-    }
-
-    /// Index of the item that an event names, or the next free one for an unknown item.
-    pub(super) fn resolve_index(
-        &self,
-        output_index: Option<usize>,
-        item_id: Option<&str>,
-    ) -> Result<usize, AzureError> {
-        output_index
-            .or_else(|| {
-                let id = non_empty_id(item_id)?;
-                self.item_id_to_index.get(id).copied()
-            })
-            .map_or_else(|| self.next_free_index(), Ok)
-    }
-
-    /// Index of the text or reasoning item that a streamed event belongs to.
-    ///
-    /// Resolves explicit `output_index` first, then known `item_id`, then the latest open item of
-    /// the same kind (without an ID when an unknown `item_id` is supplied, or any open item when
-    /// neither `output_index` nor `item_id` is supplied), allocating a free index only when no
-    /// matching item exists.
-    pub(super) fn resolve_streamed_item_index(
-        &self,
-        kind: StreamedTextKind,
-        output_index: Option<usize>,
-        item_id: Option<&str>,
-    ) -> Result<usize, AzureError> {
-        if let Some(idx) = output_index {
-            return Ok(idx);
-        }
-        let open = match kind {
-            StreamedTextKind::Text => &self.open_text,
-            StreamedTextKind::Reasoning => &self.open_reasoning,
-        };
-        if let Some(id) = non_empty_id(item_id) {
-            if let Some(&idx) = self.item_id_to_index.get(id) {
-                return Ok(idx);
-            }
-            if let Some(idx) = open.last_open_without_id() {
-                return Ok(idx);
-            }
-            return self.next_free_index();
-        }
-        open.last_open().map_or_else(|| self.next_free_index(), Ok)
-    }
-
-    fn bind_item_id(&mut self, item_id: Option<&str>, index: usize) {
-        if let Some(id) = non_empty_id(item_id) {
-            let mapped = *self.item_id_to_index.entry(id.to_owned()).or_insert(index);
-            if mapped == index {
-                self.open_text.mark_identified(index);
-                self.open_reasoning.mark_identified(index);
-            }
-        }
-    }
-
-    fn set_item_id(&mut self, item_id: Option<&str>, index: usize) {
-        if let Some(id) = non_empty_id(item_id) {
-            self.item_id_to_index.insert(id.to_owned(), index);
-            self.open_text.mark_identified(index);
-            self.open_reasoning.mark_identified(index);
-        }
-    }
-
-    /// Record reasoning text extracted by [`oms_provider_support::StreamMarkupHealer`] from a
-    /// streamed text item at `text_output_index`.
-    pub(super) fn push_healed_reasoning(&mut self, text_output_index: usize, delta: &str) {
-        if !delta.is_empty() {
-            self.healed_reasoning_for_text
-                .entry(text_output_index)
-                .or_default()
-                .push_str(delta);
-        }
-    }
-
-    /// Ensure `output_index` holds a text item, append healed visible text `delta`, and bind any
-    /// `item_id`. Returns `true` when `output_index` is a text item.
-    pub(super) fn push_healed_text_delta(
-        &mut self,
-        output_index: usize,
-        item_id: Option<&str>,
-        delta: &str,
-    ) -> bool {
-        let item_id = non_empty_id(item_id);
-        let matched = match self.items.entry(output_index) {
-            std::collections::btree_map::Entry::Occupied(mut occ) => {
-                if let OutputItemState::Text { text } = occ.get_mut() {
-                    text.push_str(delta);
-                    true
-                } else {
-                    false
-                }
-            }
-            std::collections::btree_map::Entry::Vacant(vac) => {
-                vac.insert(OutputItemState::Text {
-                    text: delta.to_owned(),
-                });
-                self.open_text.open_new(output_index, item_id.is_some());
-                true
-            }
-        };
-        if matched {
-            self.bind_item_id(item_id, output_index);
-        }
-        matched
-    }
-
-    /// Close a text item whose content was already streamed through [`oms_provider_support::StreamMarkupHealer`]
-    /// without overwriting its healed text with raw unhealed text from `done`/`completed`.
-    pub(super) fn close_healed_text_item(&mut self, output_index: usize, item_id: Option<&str>) {
-        if matches!(
-            self.items.get(&output_index),
-            Some(OutputItemState::Text { .. })
-        ) {
-            self.open_text.mark_closed(output_index);
-            self.set_item_id(item_id, output_index);
-        }
-    }
-
-    /// Append streamed assistant text to the matching text item, creating one when needed.
-    /// Returns `true` when the text was applied to a text item.
-    pub(super) fn push_text_delta(
-        &mut self,
-        output_index: Option<usize>,
-        item_id: Option<&str>,
-        delta: &str,
-    ) -> Result<bool, AzureError> {
-        let item_id = non_empty_id(item_id);
-        if delta.is_empty() && output_index.is_none() && item_id.is_none() {
-            return Ok(false);
-        }
-        let idx =
-            self.resolve_streamed_item_index(StreamedTextKind::Text, output_index, item_id)?;
-        let matched = match self.items.entry(idx) {
-            std::collections::btree_map::Entry::Occupied(mut occ) => {
-                if let OutputItemState::Text { text } = occ.get_mut() {
-                    text.push_str(delta);
-                    true
-                } else {
-                    false
-                }
-            }
-            std::collections::btree_map::Entry::Vacant(vac) => {
-                vac.insert(OutputItemState::Text {
-                    text: delta.to_owned(),
-                });
-                self.open_text.open_new(idx, item_id.is_some());
-                true
-            }
-        };
-        if matched {
-            self.bind_item_id(item_id, idx);
-        }
-        Ok(matched)
-    }
-
-    /// Fill in final assistant text when deltas were absent or empty.
-    pub(super) fn finish_text(
-        &mut self,
-        output_index: Option<usize>,
-        item_id: Option<&str>,
-        full_text: &str,
-    ) -> Result<(), AzureError> {
-        let item_id = non_empty_id(item_id);
-        if full_text.is_empty() {
-            if let Some(idx) = output_index {
-                if matches!(self.items.get(&idx), Some(OutputItemState::Text { .. })) {
-                    self.bind_item_id(item_id, idx);
-                }
-            }
-            return Ok(());
-        }
-        let idx =
-            self.resolve_streamed_item_index(StreamedTextKind::Text, output_index, item_id)?;
-        let matched = match self.items.entry(idx) {
-            std::collections::btree_map::Entry::Occupied(mut occ) => {
-                if let OutputItemState::Text { text } = occ.get_mut() {
-                    if text.is_empty() {
-                        full_text.clone_into(text);
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
-            std::collections::btree_map::Entry::Vacant(vac) => {
-                vac.insert(OutputItemState::Text {
-                    text: full_text.to_owned(),
-                });
-                self.open_text.open_new(idx, item_id.is_some());
-                true
-            }
-        };
-        if matched {
-            self.bind_item_id(item_id, idx);
-        }
-        Ok(())
-    }
-
-    /// Append streamed reasoning text to the matching reasoning item, creating one when needed.
-    /// Returns `true` when the text was applied to a reasoning item.
-    pub(super) fn push_reasoning_delta(
-        &mut self,
-        output_index: Option<usize>,
-        item_id: Option<&str>,
-        delta: &str,
-    ) -> Result<bool, AzureError> {
-        let item_id = non_empty_id(item_id);
-        let idx =
-            self.resolve_streamed_item_index(StreamedTextKind::Reasoning, output_index, item_id)?;
-        let matched = match self.items.entry(idx) {
-            std::collections::btree_map::Entry::Occupied(mut occ) => {
-                if let OutputItemState::Reasoning { text, .. } = occ.get_mut() {
-                    text.push_str(delta);
-                    true
-                } else {
-                    false
-                }
-            }
-            std::collections::btree_map::Entry::Vacant(vac) => {
-                vac.insert(OutputItemState::Reasoning {
-                    text: delta.to_owned(),
-                    signature: None,
-                    signed_item: None,
-                });
-                self.open_reasoning.open_new(idx, item_id.is_some());
-                true
-            }
-        };
-        if matched {
-            self.bind_item_id(item_id, idx);
-        }
-        Ok(matched)
-    }
-
-    /// Fill in final reasoning text when deltas were absent or empty.
-    pub(super) fn finish_reasoning(
-        &mut self,
-        output_index: Option<usize>,
-        item_id: Option<&str>,
-        full_text: &str,
-    ) -> Result<(), AzureError> {
-        let item_id = non_empty_id(item_id);
-        if full_text.is_empty() {
-            if let Some(idx) = output_index {
-                if matches!(
-                    self.items.get(&idx),
-                    Some(OutputItemState::Reasoning { .. })
-                ) {
-                    self.bind_item_id(item_id, idx);
-                }
-            }
-            return Ok(());
-        }
-        let idx =
-            self.resolve_streamed_item_index(StreamedTextKind::Reasoning, output_index, item_id)?;
-        let matched = match self.items.entry(idx) {
-            std::collections::btree_map::Entry::Occupied(mut occ) => {
-                if let OutputItemState::Reasoning { text, .. } = occ.get_mut() {
-                    if text.is_empty() {
-                        full_text.clone_into(text);
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
-            std::collections::btree_map::Entry::Vacant(vac) => {
-                vac.insert(OutputItemState::Reasoning {
-                    text: full_text.to_owned(),
-                    signature: None,
-                    signed_item: None,
-                });
-                self.open_reasoning.open_new(idx, item_id.is_some());
-                true
-            }
-        };
-        if matched {
-            self.bind_item_id(item_id, idx);
-        }
-        Ok(())
-    }
-
-    /// The call that an argument event names. Its arguments can arrive before the event that
-    /// announces it, so an unknown call is created here.
-    pub(super) fn pending_call(
-        &mut self,
-        output_index: Option<usize>,
-        item_id: Option<&str>,
-        id_alloc: &LogicalCallIdAllocator,
-    ) -> Result<&mut PendingFunctionCall, AzureError> {
-        let idx = self.resolve_index(output_index, item_id)?;
-        let item = match self.items.entry(idx) {
-            std::collections::btree_map::Entry::Occupied(occ) => occ.into_mut(),
-            std::collections::btree_map::Entry::Vacant(vac) => {
-                let logical_call_id = id_alloc.allocate()?;
-                if let Some(id) = non_empty_id(item_id) {
-                    self.item_id_to_index.insert(id.to_owned(), idx);
-                }
-                vac.insert(OutputItemState::FunctionCall(PendingFunctionCall {
-                    logical_call_id,
-                    raw_call_id: None,
-                    raw_item_id: item_id.map(ToOwned::to_owned),
-                    tool_name: String::new(),
-                    arguments_buf: String::new(),
-                    final_arguments: None,
-                }))
-            }
-        };
-        let OutputItemState::FunctionCall(call) = item else {
-            return Err(AzureError::MalformedResponse(format!(
-                "function call arguments arrived for output item {idx}, which is not a function call"
-            )));
-        };
-        Ok(call)
-    }
-
-    /// Keep the exact text of a complete reasoning item with encrypted content.
-    ///
-    /// Its content replaces the one from an earlier event, which can be incomplete.
-    pub(super) fn keep_signed_item(&mut self, output_index: usize, item_json: &str) {
-        if let Some(OutputItemState::Reasoning {
-            signature,
-            signed_item,
-            ..
-        }) = self.items.get_mut(&output_index)
-        {
-            if let Some(content) = encrypted_content(item_json) {
-                *signature = Some(content);
-                *signed_item = Some(item_json.to_owned());
-            }
-        }
-    }
-}
 
 /// The item itself when it is a reasoning item.
 pub(super) fn reasoning_item(item: &Value) -> Option<&Value> {
     (item.get("type").and_then(Value::as_str) == Some("reasoning")).then_some(item)
+}
+
+/// Refusal content extracted from a `message` item containing at least one `{"type": "refusal"}`
+/// part.
+pub(super) struct MessageRefusal {
+    /// First non-empty refusal message text, if supplied by the server.
+    pub(super) text: Option<String>,
+}
+
+/// Inspect a `message` item for any `{"type": "refusal"}` content parts.
+///
+/// Returns `None` when the item contains no refusal parts, or `Some(MessageRefusal)` when at
+/// least one refusal part is present.
+pub(super) fn extract_message_refusal(item: &Value) -> Option<MessageRefusal> {
+    if item.get("type").and_then(Value::as_str) != Some("message") {
+        return None;
+    }
+    let content_arr = item.get("content").and_then(Value::as_array)?;
+    let mut found = false;
+    let mut text: Option<String> = None;
+    for part in content_arr {
+        if part.get("type").and_then(Value::as_str) == Some("refusal") {
+            found = true;
+            if text.is_none() {
+                text = part
+                    .get("refusal")
+                    .or_else(|| part.get("text"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|val| !val.is_empty())
+                    .map(ToOwned::to_owned);
+            }
+        }
+    }
+    found.then_some(MessageRefusal { text })
+}
+
+/// Returns `true` when a terminal `response` object indicates failure, refusal, content-filter
+/// isolation, or cancellation/abort — meaning held-back stream healer buffers must be discarded
+/// rather than flushed before ingesting the terminal frame.
+pub(super) fn response_is_terminal_isolated_or_failed(response: &Value) -> bool {
+    let status = response
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|val| !val.is_empty());
+    let incomplete_reason = response
+        .pointer("/incomplete_details/reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|val| !val.is_empty());
+
+    if matches!(status, Some("failed" | "content_filter"))
+        || incomplete_reason == Some("content_filter")
+        || aborted_responses_finish_reason(status, incomplete_reason).is_some()
+    {
+        return true;
+    }
+
+    response
+        .get("output")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| extract_message_refusal(item).is_some())
+        })
 }
 
 /// Inputs for reading a complete response JSON object (either non-streaming body or terminal SSE frame).
@@ -481,6 +96,7 @@ pub(super) struct ResponseObjectInput<'a> {
     pub(super) response: &'a Value,
     pub(super) json: &'a str,
     pub(super) emit_text_deltas: bool,
+    pub(super) forced_status: Option<&'a str>,
 }
 
 /// Read a complete response. `input.json` is its text, or the text of the stream frame that has it.
@@ -496,6 +112,7 @@ pub(super) async fn ingest_response_object(
         response,
         json,
         emit_text_deltas,
+        forced_status,
     } = input;
     if let Some(id) = response
         .get("id")
@@ -519,6 +136,13 @@ pub(super) async fn ingest_response_object(
             return Err(AzureError::ProviderResponseFailed { code, message });
         }
     }
+    if let Some(forced) = forced_status {
+        if forced == "cancelled" {
+            acc.status = Some("cancelled".to_owned());
+        } else {
+            acc.status.get_or_insert_with(|| forced.to_owned());
+        }
+    }
 
     if let Some(reason) = response
         .pointer("/incomplete_details/reason")
@@ -532,14 +156,62 @@ pub(super) async fn ingest_response_object(
     if let Some(usage) = response.get("usage").and_then(parse_token_usage) {
         acc.usage = Some(usage);
     }
-    acc.is_unstored = response.get("store").and_then(Value::as_bool) == Some(false);
+    if response.get("store").and_then(Value::as_bool) == Some(false) {
+        acc.is_unstored = true;
+    }
 
-    if let Some(output_arr) = response.get("output").and_then(Value::as_array) {
-        let item_texts = if output_arr.iter().any(|item| reasoning_item(item).is_some()) {
-            response_output_items(json)
-        } else {
-            Vec::new()
-        };
+    let output_arr = response.get("output").and_then(Value::as_array);
+
+    // Pre-scan all output items for refusal parts BEFORE emitting any `TextDelta` /
+    // `ReasoningDelta` or running `ThinkingLoopDetector`.
+    if let Some(items) = output_arr {
+        for item in items {
+            if let Some(refusal) = extract_message_refusal(item) {
+                acc.record_refusal_text(refusal.text.as_deref());
+                guards.discard_active_healer();
+                if !acc.refusal_emitted {
+                    let refusal_msg = refusal
+                        .text
+                        .or_else(|| {
+                            (!acc.refusal_buf.trim().is_empty())
+                                .then(|| std::mem::take(&mut acc.refusal_buf))
+                        })
+                        .unwrap_or_else(|| "model refused request".to_owned());
+                    acc.refusal_emitted = true;
+                    let provider_code =
+                        acc.is_content_filter().then(|| "content_filter".to_owned());
+                    send_event(
+                        sink,
+                        ProviderEvent::RefusalDiagnostic {
+                            message: refusal_msg,
+                            provider_code,
+                        },
+                    )
+                    .await?;
+                }
+            }
+        }
+    }
+
+    // Refused and content-filtered turns must never emit `TextDelta`/`ReasoningDelta`, trip
+    // `ThinkingLoopDetected`, or retain tool calls or assistant content.
+    if acc.is_refused_or_filtered() {
+        guards.discard_active_healer();
+        return Ok(());
+    }
+
+    let is_aborted = acc.is_aborted();
+    if is_aborted {
+        guards.discard_active_healer();
+    }
+
+    if let Some(output_arr) = output_arr {
+        let item_texts =
+            if !is_aborted && output_arr.iter().any(|item| reasoning_item(item).is_some()) {
+                response_output_items(json)
+            } else {
+                Vec::new()
+            };
         let preexisting_indices: HashSet<usize> = acc.items.keys().copied().collect();
         // Streamed items that an item of this response names by its ID.
         let known_indices: HashSet<usize> = output_arr
@@ -550,31 +222,9 @@ pub(super) async fn ingest_response_object(
         let mut claimed_indices: HashSet<usize> = HashSet::new();
 
         for (idx, item) in output_arr.iter().enumerate() {
-            if item.get("type").and_then(Value::as_str) == Some("message") {
-                if let Some(content_arr) = item.get("content").and_then(Value::as_array) {
-                    for part in content_arr {
-                        if part.get("type").and_then(Value::as_str) == Some("refusal") {
-                            let refusal_msg = part
-                                .get("refusal")
-                                .or_else(|| part.get("text"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("model refused request")
-                                .to_owned();
-                            acc.had_refusal = true;
-                            if !acc.refusal_emitted {
-                                acc.refusal_emitted = true;
-                                send_event(
-                                    sink,
-                                    ProviderEvent::RefusalDiagnostic {
-                                        message: refusal_msg,
-                                        provider_code: None,
-                                    },
-                                )
-                                .await?;
-                            }
-                        }
-                    }
-                }
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+            if is_aborted && !matches!(item_type, "message" | "reasoning") {
+                continue;
             }
 
             let item_id_opt = item
@@ -582,7 +232,6 @@ pub(super) async fn ingest_response_object(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|text| !text.is_empty());
-            let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
             let call_id_opt = item
                 .get("call_id")
                 .and_then(Value::as_str)
@@ -610,6 +259,15 @@ pub(super) async fn ingest_response_object(
 
             claimed_indices.insert(target_idx);
             let existed_before = acc.items.contains_key(&target_idx);
+
+            if is_aborted {
+                // Aborted/cancelled responses must not emit `TextDelta`/`ReasoningDelta` or run
+                // `ThinkingLoopDetector`/`StreamMarkupHealer`, while preserving any partial text
+                // already collected.
+                ingest_output_item(acc, target_idx, item, id_alloc, true)?;
+                continue;
+            }
+
             if item_type == "message"
                 && guards.has_healer()
                 && guards.was_text_item_healed(target_idx)
@@ -762,6 +420,10 @@ pub(super) fn ingest_output_item(
         }
 
         "message" => {
+            if let Some(refusal) = extract_message_refusal(item) {
+                acc.record_refusal_text(refusal.text.as_deref());
+                return Ok(());
+            }
             let mut extracted_text = String::new();
             if let Some(content_arr) = item.get("content").and_then(Value::as_array) {
                 for part in content_arr {

@@ -358,10 +358,9 @@ impl AzureOpenAiResponsesProvider {
         let connection_epoch = self.connection_epoch();
         let mut encode_opts = EncodeOptions::new(self.clock.now_unix_ms())
             .with_connection_epoch(connection_epoch)
-            .with_force_full_history_fallback(true);
-        if !self.no_encrypted_reasoning.load(Ordering::Relaxed) {
-            encode_opts = encode_opts.with_replay_store(self.replay_store.as_ref());
-        }
+            .with_force_full_history_fallback(true)
+            .with_replay_store(self.replay_store.as_ref())
+            .with_omit_encrypted_reasoning(self.no_encrypted_reasoning.load(Ordering::Relaxed));
         if let Some(ref resolver) = self.contribution_resolver {
             encode_opts = encode_opts.with_contribution_resolver(resolver.as_ref());
         }
@@ -536,7 +535,7 @@ impl AzureOpenAiResponsesProvider {
             .await
     }
 
-    /// Execute a streaming provider turn with additive Wave 0 [`ModelRequestOptions`]
+    /// Execute a streaming provider turn with additive [`ModelRequestOptions`]
     /// (`ServiceTier`, `CacheRetention`, `SamplingParams`) returning the strongly typed
     /// [`AzureError`].
     pub async fn stream_turn_with_options_typed(
@@ -558,10 +557,9 @@ impl AzureOpenAiResponsesProvider {
             let mut options = EncodeOptions::new(self.clock.now_unix_ms())
                 .with_connection_epoch(connection_epoch)
                 .with_force_full_history_fallback(lost_response)
-                .with_request_options(&request_options);
-            if !omit_reasoning {
-                options = options.with_replay_store(self.replay_store.as_ref());
-            }
+                .with_request_options(&request_options)
+                .with_replay_store(self.replay_store.as_ref())
+                .with_omit_encrypted_reasoning(omit_reasoning);
             if let Some(resolver) = &self.contribution_resolver {
                 options = options.with_contribution_resolver(resolver.as_ref());
             }
@@ -599,7 +597,7 @@ impl AzureOpenAiResponsesProvider {
                 && attempt_err.error.is_rejected_reasoning()
             {
                 omit_reasoning = true;
-                include_was_rejected = encoded.verbatim_input.is_empty();
+                include_was_rejected = !encoded.has_encrypted_reasoning_input;
             } else {
                 return Err(attempt_err.error);
             }
@@ -796,10 +794,12 @@ impl AzureOpenAiResponsesProvider {
             now_unix_ms: self.clock.now_unix_ms(),
             continuation_ttl_ms: self.config.continuation_ttl_ms,
         };
+        let allow_continuation = self.config.store_responses != Some(false);
         let body = ResponseBody::new(stream_resp);
         match parse_response_gated(
             body,
             &parse_ctx,
+            allow_continuation,
             &self.logical_call_ids,
             event_tx,
             self.replay_store.as_ref(),

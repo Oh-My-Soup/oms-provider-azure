@@ -16,10 +16,12 @@ use std::{
 use async_trait::async_trait;
 use oms_contracts::{
     AttemptId, AuthorizationDomain, BranchId, CacheRetention, CanonicalMessage, ContentBlock,
-    ContentDigest, ExecutionOwner, HttpBrokerRequest, HttpBrokerResponse, LogicalCallId,
-    MessageRole, ModelRequestOptions, ModuleId, PROVIDER_ATTACHMENT_VERSION, PromptCacheRoutingKey,
-    ProviderAccountAffinity, ProviderEvent, ProviderRequestPlan, ReplayAttachment, ReplayMode,
-    RunId, SecretHandleId, ServiceTier, SessionId, TokenUsage, ToolCallSpec, TurnId,
+    ContentDigest, Continuation, ExecutionOwner, HttpBrokerRequest, HttpBrokerResponse,
+    LogicalCallId, MessageRole, ModelRequestOptions, ModuleId, PROVIDER_ATTACHMENT_VERSION,
+    PromptCacheRoutingKey, ProviderAccountAffinity, ProviderCallId, ProviderEvent,
+    ProviderFinishReason, ProviderRequestPlan, ReplayAttachment, ReplayMode, RunId, SecretHandleId,
+    ServiceTier, SessionId, TokenUsage, ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock,
+    TurnId,
 };
 use oms_provider_azure::{
     AzureAuthChain, AzureAuthChainConfig, AzureAuthKind, AzureCompactionItem,
@@ -27,11 +29,12 @@ use oms_provider_azure::{
     AzureOpenAiResponsesProvider, AzureReasoningEffort, AzureServiceTier, AzureStreamGuards,
     Clock as _, ENV_AZURE_CLIENT_ID, ENV_AZURE_CLIENT_SECRET, ENV_AZURE_TENANT_ID, EncodeOptions,
     FixedClock, InMemoryReplayPayloadStore, LogicalCallIdAllocator, MapEnvSource,
-    PROVIDER_MODULE_ID, ParseContext, RetryPolicy, SignedReasoningPayload, StreamHealChunk,
-    StreamHealConfig, SystemClock, ThinkingLoopConfig, ThinkingLoopDetection, ThinkingLoopKind,
-    encode_azure_compaction_request, encode_azure_responses_request_with_options,
-    parse_azure_compaction_response, parse_responses_body_with_guards,
-    parse_responses_chunks_with_guards, resolve_azure_compact_endpoint,
+    PROVIDER_MODULE_ID, ParseContext, RequestReplayStrategy, RetryPolicy, SignedReasoningPayload,
+    StreamHealChunk, StreamHealConfig, SystemClock, ThinkingLoopConfig, ThinkingLoopDetection,
+    ThinkingLoopKind, compute_projection_digest, encode_azure_compaction_request,
+    encode_azure_responses_request_with_options, parse_azure_compaction_response,
+    parse_responses_body_with_guards, parse_responses_chunks_with_guards,
+    resolve_azure_compact_endpoint,
 };
 use oms_provider_support::{load_verified_payload, store_verified_payload};
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, Provider, SdkError};
@@ -235,10 +238,10 @@ impl HttpCredentialBroker for QueuedStreamBroker {
 
 fn sample_config() -> AzureOpenAiResponsesConfig {
     AzureOpenAiResponsesConfig::from_resource(
-        "contoso-wave2",
+        "contoso-azure",
         "gpt-5.4",
-        ProviderAccountAffinity::new("acct-wave2").unwrap(),
-        SecretHandleId::new("azure-wave2-key").unwrap(),
+        ProviderAccountAffinity::new("acct-azure").unwrap(),
+        SecretHandleId::new("azure-api-key").unwrap(),
     )
 }
 
@@ -270,8 +273,8 @@ fn sample_plan(messages: Vec<CanonicalMessage>) -> ProviderRequestPlan {
         projection_constraints: None,
         cache_routing_key: Some(PromptCacheRoutingKey::new("sess-cache-key-42").unwrap()),
         prefix_fingerprint: None,
-        authorization_domain: AuthorizationDomain::new("domain-wave2").unwrap(),
-        plan_digest: ContentDigest::sha256_of(b"wave2-plan"),
+        authorization_domain: AuthorizationDomain::new("domain-azure").unwrap(),
+        plan_digest: ContentDigest::sha256_of(b"azure-plan"),
     }
 }
 
@@ -298,7 +301,7 @@ fn resolve_azure_compact_endpoint_normalizes_paths_preserves_api_version_and_fai
         resolve_azure_compact_endpoint(&resource_v1, None)
             .unwrap()
             .as_str(),
-        "https://contoso-wave2.openai.azure.com/openai/v1/responses/compact?api-version=v1"
+        "https://contoso-azure.openai.azure.com/openai/v1/responses/compact?api-version=v1"
     );
 
     let resource_no_ver = sample_config();
@@ -306,7 +309,7 @@ fn resolve_azure_compact_endpoint_normalizes_paths_preserves_api_version_and_fai
         resolve_azure_compact_endpoint(&resource_no_ver, None)
             .unwrap()
             .as_str(),
-        "https://contoso-wave2.openai.azure.com/openai/v1/responses/compact"
+        "https://contoso-azure.openai.azure.com/openai/v1/responses/compact"
     );
 
     let explicit_responses = AzureOpenAiResponsesConfig::from_base_url(
@@ -1253,7 +1256,7 @@ async fn disabled_stream_guards_preserve_exact_legacy_passthrough_behavior() {
     let broker = Arc::new(QueuedStreamBroker::default());
     broker.push_body(200, &[("content-type", "text/event-stream")], &sse);
 
-    // Default provider leaves AzureStreamGuards disabled for 100% Wave 1 compatibility.
+    // Default provider leaves AzureStreamGuards disabled for pass-through compatibility.
     let provider = AzureOpenAiResponsesProvider::new(sample_config(), broker).unwrap();
     assert!(!provider.stream_guards().is_active());
 
@@ -1635,4 +1638,732 @@ fn compaction_parser_excludes_malformed_compaction_items_from_replacement_histor
             && item.get("id").and_then(Value::as_str) != Some("cmp_missing_field")
             && item.get("id").and_then(Value::as_str) != Some("cmp_wrong_type")
     }));
+}
+
+#[test]
+fn native_compaction_attachment_replays_verbatim_for_unpruned_and_pruned_histories() {
+    let cfg = sample_config().with_reasoning_effort(AzureReasoningEffort::Medium);
+    let replay_store = InMemoryReplayPayloadStore::new();
+    let msg1 = message(
+        1,
+        MessageRole::User,
+        vec![ContentBlock::Text {
+            text: "Early turn user question".to_owned(),
+        }],
+    );
+    let msg2 = message(
+        2,
+        MessageRole::Assistant,
+        vec![ContentBlock::Text {
+            text: "Early turn assistant answer".to_owned(),
+        }],
+    );
+    let msg3 = CanonicalMessage {
+        entry_id: 3,
+        parent_entry_id: Some(2),
+        turn_id: TurnId::new(2),
+        role: MessageRole::User,
+        content: vec![ContentBlock::Text {
+            text: "Post-compaction follow-up".to_owned(),
+        }],
+        created_at_unix_ms: 1_700_950_000_003,
+        injection_receipts: Vec::new(),
+    };
+
+    let compact_plan = sample_plan(vec![msg1.clone(), msg2.clone()]);
+    let encoded_compact = encode_azure_compaction_request(
+        &cfg,
+        &compact_plan,
+        &EncodeOptions::new(1_700_950_000_000),
+        &AzureCompactionOptions::new(),
+    )
+    .unwrap();
+
+    // Non-alphabetical key order inside `"type":"compaction"` verifies byte-for-byte verbatim replay.
+    let exact_compaction_item = r#"{"z_tag":9,"type":"compaction","id":"cmp_verbatim_1","encrypted_content":"enc_verbatim_checkpoint_v1","a_meta":1}"#;
+    let raw_compact_response = format!(
+        r#"{{"id":"cmp_resp_1","output":[{{"type":"reasoning","id":"rs_drop"}},{{"type":"message","id":"msg_keep","role":"user","content":[{{"type":"input_text","text":"Kept context"}}]}},{exact_compaction_item}]}}"#
+    );
+
+    let compact_result = parse_azure_compaction_response(
+        raw_compact_response.as_bytes(),
+        TurnId::new(4),
+        &encoded_compact,
+        Some(&replay_store),
+    )
+    .expect("compaction response should parse and store attachment");
+    assert_eq!(
+        compact_result.verbatim_items.get(&1).map(String::as_str),
+        Some(exact_compaction_item)
+    );
+    let attachment = compact_result
+        .replay_attachment
+        .clone()
+        .expect("NativeCompaction attachment must be produced");
+
+    // 1. Unpruned history `[1, 2, 3]` replaces `[1, 2]` with `replacement_history` + `[3]`.
+    let mut unpruned_plan = sample_plan(vec![msg1, msg2, msg3.clone()]);
+    unpruned_plan.replay_attachments.push(attachment.clone());
+    let unpruned_encoded = encode_azure_responses_request_with_options(
+        &cfg,
+        &unpruned_plan,
+        &EncodeOptions::new(1_700_950_001_000).with_replay_store(&replay_store),
+    )
+    .unwrap();
+    let unpruned_input = unpruned_encoded.body["input"].as_array().unwrap();
+    assert_eq!(unpruned_input.len(), 3);
+    assert_eq!(unpruned_input[0]["id"], "msg_keep");
+    assert_eq!(unpruned_input[1]["type"], "compaction");
+    assert_eq!(unpruned_input[1]["id"], "cmp_verbatim_1");
+    assert_eq!(
+        unpruned_input[2]["content"][0]["text"],
+        "Post-compaction follow-up"
+    );
+    let unpruned_wire = String::from_utf8(unpruned_encoded.body_bytes().unwrap()).unwrap();
+    assert!(
+        unpruned_wire.contains(exact_compaction_item),
+        "verbatim compaction JSON must preserve exact key order on wire: {unpruned_wire}"
+    );
+
+    // 2. Pruned history `[3 (parent=2)]` prepends `replacement_history` ahead of `[3]`.
+    let mut pruned_plan = sample_plan(vec![msg3]);
+    pruned_plan.replay_attachments.push(attachment.clone());
+    let pruned_encoded = encode_azure_responses_request_with_options(
+        &cfg,
+        &pruned_plan,
+        &EncodeOptions::new(1_700_950_002_000)
+            .with_replay_store(&replay_store)
+            .with_omit_encrypted_reasoning(true),
+    )
+    .unwrap();
+    assert!(
+        pruned_encoded.body.get("include").is_none(),
+        "omit_encrypted_reasoning(true) must omit include while preserving NativeCompaction"
+    );
+    let pruned_input = pruned_encoded.body["input"].as_array().unwrap();
+    assert_eq!(pruned_input.len(), 3);
+    assert_eq!(pruned_input[0]["id"], "msg_keep");
+    assert_eq!(pruned_input[1]["type"], "compaction");
+    assert_eq!(
+        pruned_input[2]["content"][0]["text"],
+        "Post-compaction follow-up"
+    );
+    let pruned_wire = String::from_utf8(pruned_encoded.body_bytes().unwrap()).unwrap();
+    assert!(
+        pruned_wire.contains(exact_compaction_item),
+        "pruned replay must also emit exact verbatim compaction JSON: {pruned_wire}"
+    );
+
+    // 3. Incompatible compatibility_key ignores NativeCompaction and falls back cleanly.
+    let other_cfg = cfg.clone().with_deployment_name("different-deployment");
+    let other_encoded = encode_azure_responses_request_with_options(
+        &other_cfg,
+        &unpruned_plan,
+        &EncodeOptions::new(1_700_950_003_000).with_replay_store(&replay_store),
+    )
+    .unwrap();
+    let other_input = other_encoded.body["input"].as_array().unwrap();
+    assert_eq!(other_input.len(), 3);
+    assert_eq!(
+        other_input[0]["content"][0]["text"],
+        "Early turn user question"
+    );
+
+    // 4. Empty `compaction_summary` with neither `summary` nor `encrypted_content` fails closed,
+    //    while `compaction_summary` carrying non-empty `encrypted_content` is accepted verbatim.
+    for empty_summary_json in [
+        r#"{"output":[{"type":"compaction_summary"}]}"#,
+        r#"{"output":[{"type":"compaction_summary","summary":"   "}]}"#,
+        r#"{"output":[{"type":"compaction_summary","summary":"","encrypted_content":"  "}]}"#,
+    ] {
+        let err = parse_azure_compaction_response(
+            empty_summary_json.as_bytes(),
+            TurnId::new(5),
+            &encoded_compact,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, AzureError::MalformedResponse(_)),
+            "empty compaction_summary `{empty_summary_json}` must fail closed, got {err:?}"
+        );
+    }
+
+    let encrypted_summary_raw = r#"{"z":2,"type":"compaction_summary","id":"cs_enc","encrypted_content":"enc_sum_blob","a":1}"#;
+    let encrypted_summary_body = format!(r#"{{"output":[{encrypted_summary_raw}]}}"#);
+    let summary_res = parse_azure_compaction_response(
+        encrypted_summary_body.as_bytes(),
+        TurnId::new(6),
+        &encoded_compact,
+        None,
+    )
+    .expect("compaction_summary with encrypted_content must be accepted");
+    assert_eq!(
+        summary_res.verbatim_items.get(&0).map(String::as_str),
+        Some(encrypted_summary_raw)
+    );
+}
+
+#[tokio::test]
+async fn refusal_content_filter_and_cancelled_responses_isolate_deltas_and_thinking_loop() {
+    let cfg = sample_config();
+    let ctx = ParseContext {
+        connection_epoch: oms_contracts::ConnectionEpoch::initial(),
+        turn_id: TurnId::new(20),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"isolation-ctx"),
+        compatibility_key: cfg.compatibility_key(),
+        delivered_injection_ids: BTreeSet::default(),
+        now_unix_ms: 1_700_950_000_000,
+        continuation_ttl_ms: Some(60_000),
+    };
+    let repeating_thought =
+        "Let me reconsider step alpha and verify invariant beta over and over again. ".repeat(12);
+
+    // 1. Non-streaming content_filter + refusal + looping reasoning + text must NOT emit
+    //    TextDelta / ReasoningDelta and must NOT let ThinkingLoopDetected override ContentFilter.
+    let cf_body = json!({
+        "id": "resp_cf_iso",
+        "status": "incomplete",
+        "incomplete_details": { "reason": "content_filter" },
+        "output": [
+            {
+                "type": "reasoning",
+                "id": "rs_cf",
+                "summary": [{ "type": "summary_text", "text": repeating_thought }]
+            },
+            {
+                "type": "message",
+                "id": "msg_cf",
+                "content": [
+                    { "type": "output_text", "text": "<think>hidden</think>blocked text" },
+                    { "type": "refusal", "refusal": "filtered" }
+                ]
+            }
+        ]
+    });
+    let (tx1, rx1) = mpsc::channel(32);
+    let res1 = parse_responses_body_with_guards(
+        serde_json::to_vec(&cf_body).unwrap().as_slice(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        &tx1,
+        &AzureStreamGuards::standard(),
+    )
+    .await
+    .expect("content_filter must not be overridden by ThinkingLoopDetected");
+    drop(tx1);
+    let events1 = drain_events(rx1).await;
+    assert_eq!(res1.finish_reason, ProviderFinishReason::ContentFilter);
+    assert_eq!(res1.assistant_content, [] as [ContentBlock; 0]);
+    assert_eq!(res1.tool_calls, [] as [ToolCallSpec; 0]);
+    assert!(res1.continuation.is_none());
+    assert!(
+        !events1.iter().any(|ev| matches!(
+            ev,
+            ProviderEvent::TextDelta { .. } | ProviderEvent::ReasoningDelta { .. }
+        )),
+        "content_filter must leak zero TextDelta/ReasoningDelta: {events1:?}"
+    );
+    assert_eq!(
+        events1
+            .iter()
+            .filter(|ev| matches!(ev, ProviderEvent::RefusalDiagnostic { .. }))
+            .count(),
+        1
+    );
+
+    // 2. Non-streaming cancelled response with looping reasoning + text + tool call must NOT emit
+    //    TextDelta / ReasoningDelta and must NOT trip ThinkingLoopDetected.
+    let cancelled_body = json!({
+        "id": "resp_cancel_iso",
+        "status": "cancelled",
+        "output": [
+            {
+                "type": "reasoning",
+                "id": "rs_cancel",
+                "summary": [{ "type": "summary_text", "text": repeating_thought }]
+            },
+            {
+                "type": "message",
+                "id": "msg_cancel",
+                "content": [{ "type": "output_text", "text": "<think>loop</think>cancelled text" }]
+            },
+            {
+                "type": "function_call",
+                "id": "fc_cancel",
+                "call_id": "call_cancel",
+                "name": "dangerous_tool",
+                "arguments": "{}"
+            }
+        ]
+    });
+    let (tx2, rx2) = mpsc::channel(32);
+    let res2 = parse_responses_body_with_guards(
+        serde_json::to_vec(&cancelled_body).unwrap().as_slice(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        &tx2,
+        &AzureStreamGuards::standard(),
+    )
+    .await
+    .expect("cancelled response must not be overridden by ThinkingLoopDetected");
+    drop(tx2);
+    let events2 = drain_events(rx2).await;
+    assert_eq!(res2.finish_reason, ProviderFinishReason::Cancelled);
+    assert_eq!(res2.tool_calls, [] as [ToolCallSpec; 0]);
+    assert!(res2.continuation.is_none());
+    assert!(
+        !events2.iter().any(|ev| matches!(
+            ev,
+            ProviderEvent::TextDelta { .. }
+                | ProviderEvent::ReasoningDelta { .. }
+                | ProviderEvent::ToolCallProposed(_)
+        )),
+        "cancelled body must leak zero deltas or tool proposals: {events2:?}"
+    );
+
+    // 3. SSE refusal delivered in `response.output_item.done` followed by `[DONE]` (or
+    //    `response.completed` omitting `output`) sets `had_refusal`, emits `RefusalDiagnostic`,
+    //    and suppresses earlier `function_call` items.
+    let tool_added = sse_frame(&json!({
+        "type": "response.output_item.added",
+        "output_index": 0,
+        "item": {
+            "type": "function_call",
+            "id": "fc_ref_1",
+            "call_id": "call_ref_1",
+            "name": "delete_everything",
+            "arguments": "{}"
+        }
+    }));
+    let refusal_item_done = sse_frame(&json!({
+        "type": "response.output_item.done",
+        "output_index": 1,
+        "item": {
+            "type": "message",
+            "id": "msg_ref_done",
+            "role": "assistant",
+            "content": [{ "type": "refusal", "refusal": "Policy refused in output_item.done" }]
+        }
+    }));
+    let post_refusal_text = sse_frame(&json!({
+        "type": "response.output_text.delta",
+        "output_index": 1,
+        "item_id": "msg_ref_done",
+        "delta": "leaked after refusal"
+    }));
+    let post_refusal_reasoning = sse_frame(&json!({
+        "type": "response.reasoning_text.delta",
+        "output_index": 2,
+        "delta": "leaked reasoning after refusal"
+    }));
+    let post_refusal_args = sse_frame(&json!({
+        "type": "response.function_call_arguments.delta",
+        "output_index": 0,
+        "item_id": "fc_ref_1",
+        "delta": "{\"bad\":true}"
+    }));
+    let completed_no_output = sse_frame(&json!({
+        "type": "response.completed",
+        "response": { "id": "resp_ref_no_out", "status": "completed" }
+    }));
+
+    for (label, sse) in [
+        (
+            "output_item.done refusal + [DONE]",
+            format!(
+                "{tool_added}{refusal_item_done}{post_refusal_text}{post_refusal_reasoning}{post_refusal_args}data: [DONE]\n\n"
+            ),
+        ),
+        (
+            "output_item.done refusal + completed without output",
+            format!(
+                "{tool_added}{refusal_item_done}{post_refusal_text}{post_refusal_reasoning}{post_refusal_args}{completed_no_output}"
+            ),
+        ),
+    ] {
+        let (tx, rx) = mpsc::channel(32);
+        let res = parse_responses_chunks_with_guards(
+            [sse.as_bytes()],
+            &ctx,
+            &LogicalCallIdAllocator::default(),
+            &tx,
+            &AzureStreamGuards::standard(),
+        )
+        .await
+        .expect(label);
+        drop(tx);
+        let events = drain_events(rx).await;
+        assert_eq!(res.finish_reason, ProviderFinishReason::Refusal, "{label}");
+        assert_eq!(res.tool_calls, [] as [ToolCallSpec; 0], "{label}");
+        assert_eq!(res.assistant_content, [] as [ContentBlock; 0], "{label}");
+        assert!(res.continuation.is_none(), "{label}");
+        assert!(
+            events.iter().any(|ev| matches!(
+                ev,
+                ProviderEvent::RefusalDiagnostic { message, .. }
+                    if message.contains("Policy refused in output_item.done")
+            )),
+            "{label}: missing RefusalDiagnostic in {events:?}"
+        );
+        assert!(
+            !events.iter().any(|ev| matches!(
+                ev,
+                ProviderEvent::TextDelta { .. }
+                    | ProviderEvent::ReasoningDelta { .. }
+                    | ProviderEvent::ToolCallArgumentsDelta { .. }
+                    | ProviderEvent::ToolCallProposed(_)
+            )),
+            "{label}: leaked post-refusal delta or tool call in {events:?}"
+        );
+    }
+
+    // 4. Held-back healer tag bytes before `response.cancelled` or `response.incomplete`
+    //    (`content_filter`) are discarded without leaking `TextDelta`/`ReasoningDelta`.
+    let held_tag = sse_frame(&json!({
+        "type": "response.output_text.delta",
+        "output_index": 0,
+        "item_id": "msg_held",
+        "delta": "<thi"
+    }));
+    let cancelled_frame = sse_frame(&json!({
+        "type": "response.cancelled",
+        "response": { "id": "resp_held_cancel", "status": "cancelled" }
+    }));
+    let (tx4, rx4) = mpsc::channel(32);
+    let res4 = parse_responses_chunks_with_guards(
+        [format!("{held_tag}{cancelled_frame}").as_bytes()],
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        &tx4,
+        &AzureStreamGuards::standard(),
+    )
+    .await
+    .expect("held healer buffer before response.cancelled must not fail");
+    drop(tx4);
+    let events4 = drain_events(rx4).await;
+    assert_eq!(res4.finish_reason, ProviderFinishReason::Cancelled);
+    assert!(
+        !events4.iter().any(|ev| matches!(
+            ev,
+            ProviderEvent::TextDelta { .. } | ProviderEvent::ReasoningDelta { .. }
+        )),
+        "held-back healer prefix must not flush on response.cancelled: {events4:?}"
+    );
+}
+
+#[tokio::test]
+async fn store_responses_false_suppresses_continuation_when_response_omits_store_or_ends_on_done() {
+    let cfg_unstored = sample_config().with_store_responses(Some(false));
+
+    // 1. Provider with `store_responses: Some(false)`: SSE `response.completed` omitting `"store"`,
+    //    SSE ending on `[DONE]`, and non-streaming JSON omitting `"store"` must NEVER mint a
+    //    continuation or emit `ContinuationUpdated`.
+    let sse_completed_omits_store = [
+        sse_frame(&json!({
+            "type": "response.created",
+            "response": { "id": "resp_unstored_1", "status": "in_progress" }
+        })),
+        sse_frame(&json!({
+            "type": "response.output_text.delta",
+            "output_index": 0,
+            "delta": "Hello unstored"
+        })),
+        sse_frame(&json!({
+            "type": "response.completed",
+            "response": { "id": "resp_unstored_1", "status": "completed" }
+        })),
+    ]
+    .concat();
+    let sse_done_only = [
+        sse_frame(&json!({
+            "type": "response.created",
+            "response": { "id": "resp_unstored_2", "status": "in_progress" }
+        })),
+        sse_frame(&json!({
+            "type": "response.output_text.delta",
+            "output_index": 0,
+            "delta": "Done only"
+        })),
+        "data: [DONE]\n\n".to_owned(),
+    ]
+    .concat();
+    let json_omits_store = json!({
+        "id": "resp_unstored_3",
+        "status": "completed",
+        "output": [{
+            "type": "message",
+            "content": [{ "type": "output_text", "text": "JSON unstored" }]
+        }]
+    })
+    .to_string();
+
+    for (label, content_type, body) in [
+        (
+            "SSE response.completed omitting store",
+            "text/event-stream",
+            sse_completed_omits_store,
+        ),
+        ("SSE [DONE] only", "text/event-stream", sse_done_only),
+        (
+            "JSON body omitting store",
+            "application/json",
+            json_omits_store,
+        ),
+    ] {
+        let broker = Arc::new(QueuedStreamBroker::default());
+        broker.push_body(200, &[("content-type", content_type)], &body);
+        let provider = AzureOpenAiResponsesProvider::new(cfg_unstored.clone(), broker).unwrap();
+        let (tx, rx) = mpsc::channel(16);
+        let res = provider
+            .stream_turn(
+                sample_plan(vec![message(
+                    1,
+                    MessageRole::User,
+                    vec![ContentBlock::Text {
+                        text: "ping".to_owned(),
+                    }],
+                )]),
+                tx,
+            )
+            .await
+            .expect(label);
+        let events = drain_events(rx).await;
+        assert!(
+            res.continuation.is_none(),
+            "{label}: expected continuation=None, got {:?}",
+            res.continuation
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|ev| matches!(ev, ProviderEvent::ContinuationUpdated(_))),
+            "{label}: must not emit ContinuationUpdated: {events:?}"
+        );
+    }
+
+    // 2. Direct parser (config store_responses=None): `"store": false` in `response.created`
+    //    must survive a `response.completed` that omits `"store"`, as well as `[DONE]`.
+    let ctx = ParseContext {
+        connection_epoch: oms_contracts::ConnectionEpoch::initial(),
+        turn_id: TurnId::new(21),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"created-store-false"),
+        compatibility_key: sample_config().compatibility_key(),
+        delivered_injection_ids: BTreeSet::default(),
+        now_unix_ms: 1_700_950_000_000,
+        continuation_ttl_ms: Some(60_000),
+    };
+    let sse_created_false_then_completed_omits = [
+        sse_frame(&json!({
+            "type": "response.created",
+            "response": { "id": "resp_created_false_1", "status": "in_progress", "store": false }
+        })),
+        sse_frame(&json!({
+            "type": "response.output_text.delta",
+            "output_index": 0,
+            "delta": "Hi"
+        })),
+        sse_frame(&json!({
+            "type": "response.completed",
+            "response": { "id": "resp_created_false_1", "status": "completed" }
+        })),
+    ]
+    .concat();
+    let sse_created_false_then_done = [
+        sse_frame(&json!({
+            "type": "response.created",
+            "response": { "id": "resp_created_false_2", "status": "in_progress", "store": false }
+        })),
+        sse_frame(&json!({
+            "type": "response.output_text.delta",
+            "output_index": 0,
+            "delta": "Hi"
+        })),
+        "data: [DONE]\n\n".to_owned(),
+    ]
+    .concat();
+
+    for (label, sse) in [
+        (
+            "response.created store=false + completed omitting store",
+            sse_created_false_then_completed_omits,
+        ),
+        (
+            "response.created store=false + [DONE]",
+            sse_created_false_then_done,
+        ),
+    ] {
+        let (tx, rx) = mpsc::channel(16);
+        let res = parse_responses_chunks_with_guards(
+            [sse.as_bytes()],
+            &ctx,
+            &LogicalCallIdAllocator::default(),
+            &tx,
+            &AzureStreamGuards::disabled(),
+        )
+        .await
+        .expect(label);
+        drop(tx);
+        let events = drain_events(rx).await;
+        assert!(res.continuation.is_none(), "{label}");
+        assert!(
+            !events
+                .iter()
+                .any(|ev| matches!(ev, ProviderEvent::ContinuationUpdated(_))),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn parallel_tool_results_preserve_canonical_call_order_across_turn_local_split() {
+    let cfg = sample_config();
+    let call_a = ToolCallSpec {
+        logical_call_id: LogicalCallId::new(1),
+        provider_call_id: Some(ProviderCallId::new("call_A").unwrap()),
+        provider_item_id: None,
+        execution_owner: ExecutionOwner::Host,
+        tool_name: "read_file".to_owned(),
+        arguments_json: json!({ "path": "a.rs" }),
+    };
+    let call_b = ToolCallSpec {
+        logical_call_id: LogicalCallId::new(2),
+        provider_call_id: Some(ProviderCallId::new("call_B").unwrap()),
+        provider_item_id: None,
+        execution_owner: ExecutionOwner::Host,
+        tool_name: "read_file".to_owned(),
+        arguments_json: json!({ "path": "b.rs" }),
+    };
+    let messages = vec![
+        message(
+            1,
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: "Read both files".to_owned(),
+            }],
+        ),
+        message(
+            2,
+            MessageRole::Assistant,
+            vec![
+                ContentBlock::ToolCall(call_a.clone()),
+                ContentBlock::ToolCall(call_b.clone()),
+            ],
+        ),
+        message(
+            3,
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: "Steering note".to_owned(),
+            }],
+        ),
+        message(
+            4,
+            MessageRole::Tool,
+            vec![ContentBlock::ToolResult(ToolResultBlock {
+                logical_call_id: call_b.logical_call_id,
+                provider_call_id: call_b.provider_call_id.clone(),
+                provider_item_id: None,
+                tool_name: "read_file".to_owned(),
+                outcome: ToolOutcome::Completed {
+                    output: ToolOutput::text("contents of b"),
+                },
+            })],
+        ),
+        message(
+            5,
+            MessageRole::Tool,
+            vec![ContentBlock::ToolResult(ToolResultBlock {
+                logical_call_id: call_a.logical_call_id,
+                provider_call_id: call_a.provider_call_id.clone(),
+                provider_item_id: None,
+                tool_name: "read_file".to_owned(),
+                outcome: ToolOutcome::Completed {
+                    output: ToolOutput::text("contents of a"),
+                },
+            })],
+        ),
+    ];
+
+    // 1. Continuation mode: `known = [1, 2]`, `earlier = []`, `current = [3, 4, 5]` (split at
+    //    steering User(3)) must still emit `call_A` BEFORE `call_B`.
+    let mut cont_plan = sample_plan(messages.clone());
+    let ack_digest = compute_projection_digest(&cfg, &cont_plan, &[1, 2]);
+    cont_plan.continuation = Some(Continuation {
+        connection_epoch: oms_contracts::ConnectionEpoch::initial(),
+        remote_conversation_id: None,
+        previous_response_id: Some("resp_prev_calls".to_owned()),
+        acknowledged_input: vec![1, 2],
+        projection_digest: ack_digest,
+        delivered_injection_ids: Some(BTreeSet::new()),
+        expires_at_unix_ms: Some(1_700_999_000_000),
+    });
+    let cont_encoded = encode_azure_responses_request_with_options(
+        &cfg,
+        &cont_plan,
+        &EncodeOptions::new(1_700_950_000_000),
+    )
+    .unwrap();
+    assert_eq!(cont_encoded.strategy, RequestReplayStrategy::Continuation);
+    let cont_outputs: Vec<&str> = cont_encoded.body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call_output"))
+        .filter_map(|item| item.get("call_id").and_then(Value::as_str))
+        .collect();
+    assert_eq!(cont_outputs, vec!["call_A", "call_B"]);
+
+    // 2. NativeCompaction mode covering `[1, 2]` with `known = [1, 2]`, `earlier = []`,
+    //    `current = [3, 4, 5]` must also emit `call_A` BEFORE `call_B`.
+    let replay_store = InMemoryReplayPayloadStore::new();
+    let compact_payload = AzureCompactionReplayPayload {
+        response_id: Some("cmp_order".to_owned()),
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1, 2],
+        deployment_name: "gpt-5.4".to_owned(),
+        operation_id: None,
+        replacement_history: vec![json!({
+            "type": "compaction",
+            "id": "cmp_1",
+            "encrypted_content": "enc_order_blob"
+        })],
+        verbatim_items: BTreeMap::new(),
+        compaction_item: AzureCompactionItem::EncryptedCompaction {
+            id: Some("cmp_1".to_owned()),
+            encrypted_content: "enc_order_blob".to_owned(),
+        },
+    };
+    let payload_ref = store_verified_payload(
+        Some(&replay_store),
+        serde_json::to_vec(&compact_payload).unwrap(),
+    )
+    .unwrap();
+    let mut compact_plan = sample_plan(messages);
+    compact_plan.replay_attachments.push(ReplayAttachment {
+        owner: ModuleId::new(PROVIDER_MODULE_ID).unwrap(),
+        format_version: semver::Version::parse(PROVIDER_ATTACHMENT_VERSION).unwrap(),
+        scope: "turn:1:native_compaction".to_owned(),
+        covered_entries: vec![1, 2],
+        base_projection_digest: ContentDigest::sha256_of(b"cmp-order"),
+        compatibility_key: cfg.compatibility_key(),
+        payload_ref,
+        replay_mode: ReplayMode::NativeCompaction,
+    });
+    let compact_encoded = encode_azure_responses_request_with_options(
+        &cfg,
+        &compact_plan,
+        &EncodeOptions::new(1_700_950_000_000).with_replay_store(&replay_store),
+    )
+    .unwrap();
+    let compact_outputs: Vec<&str> = compact_encoded.body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call_output"))
+        .filter_map(|item| item.get("call_id").and_then(Value::as_str))
+        .collect();
+    assert_eq!(compact_outputs, vec!["call_A", "call_B"]);
 }

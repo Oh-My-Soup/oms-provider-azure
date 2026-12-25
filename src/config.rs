@@ -621,7 +621,7 @@ pub fn resolve_azure_endpoint(config: &AzureOpenAiResponsesConfig) -> Result<Url
                 "azure_base_url must not be empty when provided".to_owned(),
             ));
         }
-        validate_raw_url_path_no_traversal(trimmed)?;
+        validate_raw_url_path_no_traversal(raw_base)?;
         // The URL is not shown, because it can contain a password or a key.
         let parsed = Url::parse(trimmed)
             .map_err(|err| AzureError::InvalidConfig(format!("invalid azure_base_url: {err}")))?;
@@ -709,22 +709,50 @@ pub(crate) fn validate_azure_api_version(raw: &str) -> Result<&str, AzureError> 
 }
 
 pub(crate) fn validate_raw_url_path_no_traversal(raw: &str) -> Result<(), AzureError> {
-    if let Some(after_scheme) = raw.split_once("://").map(|(_, rest)| rest) {
-        let path_and_more = after_scheme
-            .find('/')
-            .map_or("", |idx| after_scheme.split_at(idx).1);
-        let raw_path = path_and_more.split(['?', '#']).next().unwrap_or("");
-        let lower = raw_path.to_ascii_lowercase();
-        if raw_path.split('/').any(|seg| seg == "..")
-            || raw_path.contains('\\')
-            || lower.contains("%2e")
-            || lower.contains("%2f")
-            || lower.contains("%5c")
-        {
-            return Err(AzureError::InvalidConfig(
-                "Azure endpoint URL path must not contain traversal segments".to_owned(),
-            ));
-        }
+    if raw.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
+        return Err(AzureError::InvalidConfig(
+            "Azure endpoint URL must not contain ASCII control characters".to_owned(),
+        ));
+    }
+    if raw.contains('\\') {
+        return Err(AzureError::InvalidConfig(
+            "Azure endpoint URL must not contain backslashes".to_owned(),
+        ));
+    }
+    let trimmed = raw.trim();
+    let after_scheme = trimmed
+        .get(..8)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        .and_then(|_| trimmed.get(8..))
+        .or_else(|| {
+            trimmed
+                .get(..7)
+                .filter(|prefix| prefix.eq_ignore_ascii_case("http://"))
+                .and_then(|_| trimmed.get(7..))
+        })
+        .ok_or_else(|| {
+            AzureError::InvalidConfig(
+                "Azure endpoint URL must start with explicit https:// or http://".to_owned(),
+            )
+        })?;
+    let before_query_or_fragment = after_scheme.split(['?', '#']).next().unwrap_or("");
+    if before_query_or_fragment.is_empty() || before_query_or_fragment.starts_with('/') {
+        return Err(AzureError::InvalidConfig(
+            "Azure endpoint URL must include a non-empty authority after scheme://".to_owned(),
+        ));
+    }
+    let raw_path = before_query_or_fragment
+        .find('/')
+        .map_or("", |idx| before_query_or_fragment.split_at(idx).1);
+    let lower = raw_path.to_ascii_lowercase();
+    if raw_path.split('/').any(|seg| seg == ".." || seg == ".")
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+    {
+        return Err(AzureError::InvalidConfig(
+            "Azure endpoint URL path must not contain traversal segments".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -755,7 +783,8 @@ pub(crate) fn validate_base_url_security(url: &Url) -> Result<(), AzureError> {
     }
     let raw_path = url.path();
     let lower_path = raw_path.to_ascii_lowercase();
-    if raw_path.split('/').any(|seg| seg == "..")
+    if raw_path.split('/').any(|seg| seg == ".." || seg == ".")
+        || raw_path.contains('\\')
         || lower_path.contains("%2e")
         || lower_path.contains("%2f")
         || lower_path.contains("%5c")

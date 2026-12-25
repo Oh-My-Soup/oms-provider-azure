@@ -35,11 +35,11 @@
 //! - **Multimodal `ImageRef` Native Wire Encoding**: Validates image MIME allowlist, size
 //!   caps, and `blob:sha256:` digests fail-closed via [`ImagePayloadResolver`] and emits native
 //!   Azure `OpenAI` Responses `input_image` data-URI blocks.
-//! - **Wave 0 `ModelRequestOptions`**: Implements [`oms_sdk::Provider::stream_turn_with_options`]
+//! - **Per-Request `ModelRequestOptions`**: Implements [`oms_sdk::Provider::stream_turn_with_options`]
 //!   mapping `ServiceTier`, `CacheRetention`, and supported `SamplingParams` (`temperature`,
 //!   `top_p`, `max_output_tokens`; omitting unsupported Responses top-level `top_k` and
 //!   `stop`) onto wire requests while keeping `stream_turn` backwards-compatible.
-//! - **Native Azure Entra ID Auth Chain (`[P1-04]`)**: 4-tier [`AzureAuthChain`]
+//! - **Native Azure Entra ID Auth Chain**: 4-tier [`AzureAuthChain`]
 //!   (`AZURE_OPENAI_API_KEY` / `AZURE_OPENAI_BEARER_TOKEN` -> Service Principal
 //!   client-credentials via `login.microsoftonline.com` with `RedirectPolicy::DenyAll` ->
 //!   opt-in `IMDS` `169.254.169.254` with `Metadata: true` -> opt-in `az` CLI fallback)
@@ -51,7 +51,7 @@
 //! - **Streaming Guard Hooks**: Configurable [`AzureStreamGuards`] wiring
 //!   [`oms_provider_support::ThinkingLoopDetector`] and
 //!   [`oms_provider_support::StreamMarkupHealer`] into SSE and JSON parsing while preserving
-//!   100% Wave 1 backwards compatibility.
+//!   full backwards compatibility when disabled.
 //! - **Streaming**: Events are sent as the response arrives.
 //! - **UTF-8-Safe Chunked SSE Parsing**: Incrementally buffers raw bytes across network
 //!   chunk boundaries so multi-byte UTF-8 characters split across frames decode losslessly.

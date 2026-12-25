@@ -25,7 +25,7 @@ use oms_provider_azure::{
     AzureOpenAiResponsesConfig, AzureOpenAiResponsesProvider, Clock, ENV_AZURE_CLIENT_ID,
     ENV_AZURE_CLIENT_SECRET, ENV_AZURE_OPENAI_API_KEY, ENV_AZURE_OPENAI_BEARER_TOKEN,
     ENV_AZURE_OPENAI_ENTRA_TOKEN, ENV_AZURE_TENANT_ID, FixedClock, MapEnvSource,
-    PROVIDER_MODULE_ID, SystemClock, ZeroizingSecret,
+    PROVIDER_MODULE_ID, SystemClock, ZeroizingSecret, resolve_azure_compact_endpoint,
 };
 use oms_sdk::{HttpCredentialBroker as _, Provider, SdkError};
 use oms_security_runtime::{LiveEpochFence, ScopedHttpCredentialBroker, StreamingLiteralRedactor};
@@ -1565,4 +1565,267 @@ async fn service_principal_scrubs_raw_and_percent_encoded_client_secret_from_err
     }
 
     entra_srv.await.unwrap();
+}
+
+#[test]
+fn entra_imds_and_azure_urls_reject_backslashes_control_chars_slashless_schemes_and_encoded_traversal()
+ {
+    let affinity = ProviderAccountAffinity::new("acct-url-sec").unwrap();
+    let handle = SecretHandleId::new("azure-url-sec-key").unwrap();
+    let base_resource_cfg = AzureOpenAiResponsesConfig::from_resource(
+        "contoso-sec",
+        "gpt-5.4",
+        affinity.clone(),
+        handle.clone(),
+    );
+
+    // Endpoint base URL and compact override bypass vectors must all fail closed.
+    for bad_endpoint in [
+        "https://res.openai.azure.com\\openai\\v1\\..\\admin/responses",
+        "https://res.openai.azure.com/openai/v1/.\t./admin/responses",
+        "https://res.openai.azure.com/openai/v1/responses\r\n",
+        "\thttps://res.openai.azure.com/openai/v1/responses",
+        "https:res.openai.azure.com/openai/v1/../admin/responses",
+        "https:\\\\res.openai.azure.com/openai/v1/../admin/responses",
+        "https:///res.openai.azure.com/openai/v1/../admin/responses",
+        "https://res.openai.azure.com/openai/v1/./responses",
+        "https://res.openai.azure.com/openai/%2e%2e/responses",
+        "https://res.openai.azure.com/openai/%2f/responses",
+        "https://res.openai.azure.com/openai/%5c/responses",
+    ] {
+        let cfg = AzureOpenAiResponsesConfig::from_base_url(
+            bad_endpoint,
+            "gpt-5.4",
+            affinity.clone(),
+            handle.clone(),
+        );
+        assert!(
+            matches!(cfg.resolve_endpoint(), Err(AzureError::InvalidConfig(_))),
+            "resolve_endpoint must reject `{bad_endpoint:?}`"
+        );
+        assert!(
+            matches!(
+                resolve_azure_compact_endpoint(&base_resource_cfg, Some(bad_endpoint)),
+                Err(AzureError::InvalidConfig(_))
+            ),
+            "resolve_azure_compact_endpoint must reject `{bad_endpoint:?}`"
+        );
+    }
+
+    // Entra ID authority URL validation must reject raw & post-parse traversal, backslashes,
+    // control characters, slashless schemes, userinfo, and fragments.
+    for bad_entra in [
+        "https://login.microsoftonline.com\\foo\\%2e%2e\\bar",
+        "https:login.microsoftonline.com/tenant/../admin",
+        "https:\\\\login.microsoftonline.com/tenant",
+        "https:///login.microsoftonline.com/tenant",
+        "https://login.microsoftonline.com/.\t./admin",
+        "https://login.microsoftonline.com/tenant\r\n",
+        "https://login.microsoftonline.com/tenant/%2e%2e/bar",
+        "https://login.microsoftonline.com/tenant/%2f/bar",
+        "https://login.microsoftonline.com/tenant/%5c/bar",
+        "https://user:pass@login.microsoftonline.com",
+        "https://login.microsoftonline.com#frag",
+    ] {
+        let err = AzureAuthChainConfig::new()
+            .with_entra_authority_url(bad_entra)
+            .validate()
+            .unwrap_err();
+        assert!(
+            err.is_auth_error(),
+            "Entra URL `{bad_entra:?}` must fail with AzureError::Auth, got {err:?}"
+        );
+    }
+
+    // IMDS endpoint URL validation must reject raw & post-parse traversal, backslashes,
+    // control characters, slashless schemes, userinfo, and fragments.
+    for bad_imds in [
+        "http:169.254.169.254/metadata/%2e%2e/instance",
+        "http://169.254.169.254\\metadata\\..\\instance",
+        "http:\\\\169.254.169.254/metadata/identity/oauth2/token",
+        "http:///169.254.169.254/metadata/identity/oauth2/token",
+        "http://169.254.169.254/metadata/.\t./instance",
+        "http://169.254.169.254/metadata/identity/oauth2/token\r\n",
+        "http://169.254.169.254/metadata/%2e%2e/instance",
+        "http://169.254.169.254/metadata/%2f/instance",
+        "http://169.254.169.254/metadata/%5c/instance",
+        "http://user:pass@169.254.169.254/metadata/identity/oauth2/token",
+        "http://169.254.169.254/metadata/identity/oauth2/token#frag",
+    ] {
+        let err = AzureAuthChainConfig::new()
+            .with_imds_endpoint_url(bad_imds)
+            .validate()
+            .unwrap_err();
+        assert!(
+            err.is_auth_error(),
+            "IMDS URL `{bad_imds:?}` must fail with AzureError::Auth, got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn auth_chain_lease_cache_re_registers_on_broker_switch_and_external_revocation() {
+    let api_key_secret = "az-broker-liveness-key-777766665555";
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = api_listener.local_addr().unwrap();
+
+    let api_srv = tokio::spawn(async move {
+        for _ in 0..4 {
+            let (mut stream, _) = api_listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await;
+            assert_eq!(
+                req.headers.get("api-key").map(String::as_str),
+                Some(api_key_secret)
+            );
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                &[],
+                br#"{"ok":true}"#,
+            )
+            .await;
+        }
+    });
+
+    let env = Arc::new(MapEnvSource::new().with_var(ENV_AZURE_OPENAI_API_KEY, api_key_secret));
+    let chain = AzureAuthChain::with_defaults()
+        .unwrap()
+        .with_env_source(env)
+        .with_clock(Arc::new(FixedClock::new(SystemClock.now_unix_ms())));
+
+    // Both brokers share the same initial LiveEpochFence so broker-instance binding alone must
+    // distinguish them when the target is identical.
+    let shared_epochs = LiveEpochFence::initial();
+    let broker_a = ScopedHttpCredentialBroker::new(shared_epochs.clone()).unwrap();
+    let broker_b = ScopedHttpCredentialBroker::new(shared_epochs.clone()).unwrap();
+
+    let account = ProviderAccountAffinity::new("acct-broker-liveness").unwrap();
+    let scope = CredentialScope {
+        provider_instance: PROVIDER_MODULE_ID.to_owned(),
+        account: account.clone(),
+    };
+    let target = AzureBrokerTarget {
+        allowed_origin: format!("http://{api_addr}"),
+        allowed_path_prefixes: vec!["/openai/v1/responses".to_owned()],
+        allowed_methods: vec!["POST".to_owned()],
+        account_affinity: account,
+        max_redirect_policy: RedirectPolicy::DenyAll,
+    };
+
+    let make_req = |handle: SecretHandleId, epochs: &LiveEpochFence| {
+        let snap = epochs.current();
+        HttpBrokerRequest {
+            method: "POST".to_owned(),
+            url: format!("http://{api_addr}/openai/v1/responses"),
+            headers: BTreeMap::new(),
+            body: b"{}".to_vec(),
+            secret_handle: Some(handle),
+            credential_header: Some("api-key".to_owned()),
+            credential_prefix: None,
+            credential_scope: Some(scope.clone()),
+            redirect_policy: RedirectPolicy::DenyAll,
+            timeout_ms: 5_000,
+            lease_epoch: snap.lease_epoch,
+            policy_epoch: snap.policy_epoch,
+            capability_epoch: snap.capability_epoch,
+        }
+    };
+
+    // 1. Resolve on broker_a and verify warm cache hit on broker_a.
+    let first_broker_lease = chain
+        .resolve_and_register(&broker_a, &target)
+        .await
+        .unwrap();
+    let first_broker_cached = chain
+        .resolve_and_register(&broker_a, &target)
+        .await
+        .unwrap();
+    assert_eq!(first_broker_cached, first_broker_lease);
+    let first_response = broker_a
+        .execute_http(make_req(
+            first_broker_lease.secret_handle.clone(),
+            &shared_epochs,
+        ))
+        .await
+        .expect("first_broker_lease must work on broker_a");
+    assert_eq!(first_response.status, 200);
+
+    // 2. Switching to broker_b with the exact same target MUST miss cache and register in broker_b.
+    let second_broker_initial = chain
+        .resolve_and_register(&broker_b, &target)
+        .await
+        .unwrap();
+    assert_ne!(
+        second_broker_initial.secret_handle,
+        first_broker_lease.secret_handle
+    );
+    let second_initial_response = broker_b
+        .execute_http(make_req(
+            second_broker_initial.secret_handle.clone(),
+            &shared_epochs,
+        ))
+        .await
+        .expect("second_broker_initial must be registered and authorized on broker_b");
+    assert_eq!(second_initial_response.status, 200);
+
+    // 3. External revocation on broker_b invalidates the cache and triggers clean re-registration.
+    assert!(broker_b.revoke_secret(&second_broker_initial.secret_handle));
+    let revoked_err = broker_b
+        .execute_http(make_req(
+            second_broker_initial.secret_handle.clone(),
+            &shared_epochs,
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(revoked_err, SdkError::CapabilityDenied(_)),
+        "revoked handle must be denied: {revoked_err:?}"
+    );
+
+    let re_registered_lease = chain
+        .resolve_and_register(&broker_b, &target)
+        .await
+        .unwrap();
+    assert_ne!(
+        re_registered_lease.secret_handle,
+        second_broker_initial.secret_handle
+    );
+    let re_registered_response = broker_b
+        .execute_http(make_req(
+            re_registered_lease.secret_handle.clone(),
+            &shared_epochs,
+        ))
+        .await
+        .expect("re_registered_lease must authorize on broker_b");
+    assert_eq!(re_registered_response.status, 200);
+
+    // 4. Subsequent resolution on broker_b hits cache again (self-rotation captured live epoch).
+    let re_registered_cached = chain
+        .resolve_and_register(&broker_b, &target)
+        .await
+        .unwrap();
+    assert_eq!(re_registered_cached, re_registered_lease);
+
+    // 5. Force-refresh on broker_b revokes old handle, captures post-revoke epoch, and keeps warm hit.
+    let refreshed_lease = chain.force_refresh(&broker_b, &target).await.unwrap();
+    assert_ne!(
+        refreshed_lease.secret_handle,
+        re_registered_lease.secret_handle
+    );
+    let refreshed_cached = chain
+        .resolve_and_register(&broker_b, &target)
+        .await
+        .unwrap();
+    assert_eq!(refreshed_cached, refreshed_lease);
+    let refreshed_response = broker_b
+        .execute_http(make_req(
+            refreshed_lease.secret_handle.clone(),
+            &shared_epochs,
+        ))
+        .await
+        .expect("force-refreshed lease must authorize on broker_b");
+    assert_eq!(refreshed_response.status, 200);
+
+    api_srv.await.unwrap();
 }

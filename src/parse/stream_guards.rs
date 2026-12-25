@@ -1,6 +1,6 @@
 //! Streaming guard hooks integrating [`ThinkingLoopDetector`] and [`StreamMarkupHealer`]
 //! (`oms_provider_support`) into Azure `OpenAI` Responses SSE and JSON parsing
-//! (`[P1-04]`, `CS-35`, `CS-37`).
+//! (`CS-35`, `CS-37`).
 
 use std::{collections::HashSet, fmt, sync::Arc};
 
@@ -26,7 +26,7 @@ pub type StreamHealHook = Arc<dyn Fn(&StreamHealChunk) + Send + Sync>;
 /// Configurable streaming guard hooks attached to [`crate::AzureOpenAiResponsesProvider`] or
 /// [`crate::AzureSseParser`].
 ///
-/// Defaults to [`Self::disabled`] so all Wave 1 callers remain 100% backwards-compatible; call
+/// Defaults to [`Self::disabled`] so existing callers remain backwards-compatible; call
 /// [`Self::standard`] or attach explicit configs/hooks to enable thinking-loop interruption and
 /// leaked-markup healing.
 #[derive(Clone, Default)]
@@ -54,7 +54,7 @@ impl fmt::Debug for AzureStreamGuards {
 }
 
 impl AzureStreamGuards {
-    /// Disabled guards (zero rewriting, zero loop interruption — 100% Wave 1 pass-through).
+    /// Disabled guards (zero rewriting, zero loop interruption — direct pass-through).
     pub const fn disabled() -> Self {
         Self {
             thinking_loop_config: None,
@@ -64,7 +64,7 @@ impl AzureStreamGuards {
         }
     }
 
-    /// Standard Wave 2 guards enabling both [`ThinkingLoopConfig::default`] and
+    /// Standard guards enabling both [`ThinkingLoopConfig::default`] and
     /// [`StreamHealConfig::default`].
     pub const fn standard() -> Self {
         Self {
@@ -262,6 +262,16 @@ impl ActiveStreamGuards {
         }
     }
 
+    /// Discard any bytes held back in [`StreamMarkupHealer`] without emitting deltas or triggering
+    /// thinking-loop checks (used when a turn transitions into refusal, content-filter, or
+    /// cancellation isolation).
+    pub(super) fn discard_active_healer(&mut self) {
+        self.active_healer_index = None;
+        if let Some(ref mut healer) = self.healer {
+            healer.reset();
+        }
+    }
+
     /// Flush [`StreamMarkupHealer`] strictly if it is currently tracking `output_index`.
     pub(super) fn flush_healer_for_item(
         &mut self,
@@ -319,15 +329,15 @@ impl ActiveStreamGuards {
     /// did not arrive via incremental stream deltas.
     pub(super) async fn finalize_ingested_item(
         &mut self,
-        acc: &mut super::output_items::StreamAccumulator,
+        acc: &mut super::accumulator::StreamAccumulator,
         item_type: &str,
         output_index: usize,
         emit_healed_reasoning: bool,
-        sink: &mut super::stream::EventSink<'_, '_>,
+        sink: &mut super::gate::EventSink<'_, '_>,
     ) -> Result<(), AzureError> {
         if item_type == "message" && self.has_healer() {
             let raw_text = match acc.items.get(&output_index) {
-                Some(super::output_items::OutputItemState::Text { text }) if !text.is_empty() => {
+                Some(super::accumulator::OutputItemState::Text { text }) if !text.is_empty() => {
                     Some(text.clone())
                 }
                 _ => None,
@@ -337,7 +347,7 @@ impl ActiveStreamGuards {
                 if !healed.thinking_delta.is_empty() {
                     acc.push_healed_reasoning(output_index, &healed.thinking_delta);
                     if emit_healed_reasoning {
-                        super::stream::send_event(
+                        super::gate::send_event(
                             sink,
                             oms_contracts::ProviderEvent::ReasoningDelta {
                                 delta: healed.thinking_delta,
@@ -346,7 +356,7 @@ impl ActiveStreamGuards {
                         .await?;
                     }
                 }
-                if let Some(super::output_items::OutputItemState::Text { text }) =
+                if let Some(super::accumulator::OutputItemState::Text { text }) =
                     acc.items.get_mut(&output_index)
                 {
                     *text = healed.text_delta;
@@ -354,7 +364,7 @@ impl ActiveStreamGuards {
             }
         } else if item_type == "reasoning" && !self.was_reasoning_item_streamed(output_index) {
             let reasoning_text = match acc.items.get(&output_index) {
-                Some(super::output_items::OutputItemState::Reasoning { text, .. })
+                Some(super::accumulator::OutputItemState::Reasoning { text, .. })
                     if !text.is_empty() =>
                 {
                     Some(text.clone())
@@ -371,15 +381,15 @@ impl ActiveStreamGuards {
     /// Flush any held-back healer bytes for `output_index` directly into `acc` and `sink`.
     pub(super) async fn flush_healed_item_into_sink(
         &mut self,
-        acc: &mut super::output_items::StreamAccumulator,
+        acc: &mut super::accumulator::StreamAccumulator,
         output_index: usize,
         item_id: Option<&str>,
-        sink: &mut super::stream::EventSink<'_, '_>,
+        sink: &mut super::gate::EventSink<'_, '_>,
     ) -> Result<(), AzureError> {
         if let Some(tail) = self.flush_healer_for_item(output_index)? {
             if !tail.thinking_delta.is_empty() {
                 acc.push_healed_reasoning(output_index, &tail.thinking_delta);
-                super::stream::send_event(
+                super::gate::send_event(
                     sink,
                     oms_contracts::ProviderEvent::ReasoningDelta {
                         delta: tail.thinking_delta,
@@ -390,7 +400,7 @@ impl ActiveStreamGuards {
             if !tail.text_delta.is_empty()
                 && acc.push_healed_text_delta(output_index, item_id, &tail.text_delta)
             {
-                super::stream::send_event(
+                super::gate::send_event(
                     sink,
                     oms_contracts::ProviderEvent::TextDelta {
                         delta: tail.text_delta,

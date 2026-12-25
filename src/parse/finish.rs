@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 
 use super::{
     AzureCallCorrelation, AzureReplayPayload, ParseContext,
-    output_items::{OutputItemState, StreamAccumulator},
-    stream::{EventSink, send_event},
+    accumulator::{OutputItemState, StreamAccumulator},
+    gate::{EventSink, send_event},
     stream_guards::ActiveStreamGuards,
 };
 use crate::{
@@ -44,6 +44,7 @@ pub(super) fn malformed_correlation(
 pub(super) async fn finalize_turn(
     mut acc: StreamAccumulator,
     ctx: &ParseContext,
+    allow_continuation: bool,
     sink: &mut EventSink<'_, '_>,
     replay_store: Option<&dyn ReplayPayloadStore>,
     guards: &ActiveStreamGuards,
@@ -311,7 +312,10 @@ pub(super) async fn finalize_turn(
         send_event(sink, ProviderEvent::ReplayAttachmentProduced(att.clone())).await?;
     }
 
-    let stored_response_id = acc.response_id.as_ref().filter(|_| !acc.is_unstored);
+    let stored_response_id = acc
+        .response_id
+        .as_ref()
+        .filter(|_| allow_continuation && !acc.is_unstored);
     let continuation = stored_response_id.map(|resp_id| Continuation {
         connection_epoch: ctx.connection_epoch,
         remote_conversation_id: None,
@@ -503,7 +507,7 @@ pub fn build_replay_attachments(
 }
 
 /// Non-normal Responses termination statuses that must never propose or execute tool calls.
-fn aborted_responses_finish_reason(
+pub(super) fn aborted_responses_finish_reason(
     status: Option<&str>,
     incomplete_reason: Option<&str>,
 ) -> Option<ProviderFinishReason> {

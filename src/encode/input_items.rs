@@ -17,6 +17,8 @@ pub(super) struct InputItems {
     pub(super) items: Vec<Value>,
     /// Exact JSON text of the items that must be sent as the API returned them, by index.
     pub(super) verbatim: BTreeMap<usize, String>,
+    /// Whether at least one replayed encrypted reasoning item was pushed into `items`.
+    pub(super) has_encrypted_reasoning: bool,
 }
 
 impl InputItems {
@@ -33,6 +35,30 @@ impl InputItems {
             serde_json::from_str(item_json).map_err(|error| AzureError::Json(error.to_string()))?;
         self.verbatim.insert(self.items.len(), item_json.to_owned());
         self.items.push(item);
+        Ok(())
+    }
+
+    fn push_verbatim_reasoning(&mut self, item_json: &str) -> Result<(), AzureError> {
+        self.push_verbatim(item_json)?;
+        self.has_encrypted_reasoning = true;
+        Ok(())
+    }
+
+    /// Append verified replacement history items from a [`oms_contracts::ReplayMode::NativeCompaction`]
+    /// attachment, preserving exact verbatim JSON text whenever captured for encrypted compaction
+    /// items.
+    pub(super) fn push_compaction_history(
+        &mut self,
+        history: &[Value],
+        verbatim_items: &BTreeMap<usize, String>,
+    ) -> Result<(), AzureError> {
+        for (idx, item) in history.iter().enumerate() {
+            if let Some(raw_json) = verbatim_items.get(&idx) {
+                self.push_verbatim(raw_json)?;
+            } else {
+                self.items.push(item.clone());
+            }
+        }
         Ok(())
     }
 }
@@ -96,7 +122,7 @@ impl<'a> AssistantSegment<'a> {
             return Ok(());
         }
         for item_json in self.reasoning_items {
-            input.push_verbatim(item_json)?;
+            input.push_verbatim_reasoning(item_json)?;
         }
         if !self.text_parts.is_empty() {
             input.items.push(json!({

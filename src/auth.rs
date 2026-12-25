@@ -39,7 +39,9 @@ use std::{
     },
 };
 
-use oms_contracts::{CredentialScope, ProviderAccountAffinity, RedirectPolicy, SecretHandleId};
+use oms_contracts::{
+    CapabilityEpoch, CredentialScope, ProviderAccountAffinity, RedirectPolicy, SecretHandleId,
+};
 use oms_sdk::{Clock, SystemClock};
 use oms_security_runtime::{
     BrokerSecretEntry, ScopedHttpCredentialBroker, canonical_origin, parse_canonical_origin,
@@ -584,6 +586,12 @@ struct ResolvedRawCredential {
 }
 
 struct CachedBrokeredLease {
+    /// Address identity of the broker instance where `lease.secret_handle` was registered.
+    broker_addr: usize,
+    /// Broker `capability_epoch` recorded immediately after registering this lease (and revoking
+    /// any superseded handle on the same broker). Any external `revoke_secret` or narrowing
+    /// overwrite bumps `capability_epoch` and invalidates the cache fail-closed.
+    capability_epoch: CapabilityEpoch,
     target: AzureBrokerTarget,
     lease: AzureBrokeredCredential,
 }
@@ -715,10 +723,16 @@ impl AzureAuthChain {
         let normalized_target = target.normalized()?;
         let mut cache_guard = self.cached.lock().await;
         let now_unix_ms = self.clock.now_unix_ms();
+        let broker_addr = std::ptr::from_ref(broker).addr();
+        let current_capability_epoch = broker.epochs().current().capability_epoch;
 
         if !force {
             if let Some(ref existing) = *cache_guard {
-                if existing.target == normalized_target && existing.lease.is_fresh_at(now_unix_ms) {
+                if existing.broker_addr == broker_addr
+                    && existing.capability_epoch == current_capability_epoch
+                    && existing.target == normalized_target
+                    && existing.lease.is_fresh_at(now_unix_ms)
+                {
                     return Ok(existing.lease.clone());
                 }
             }
@@ -728,12 +742,20 @@ impl AzureAuthChain {
         let lease = self.register_in_broker(broker, &normalized_target, &resolved)?;
         drop(resolved);
 
-        if let Some(previous) = cache_guard.replace(CachedBrokeredLease {
+        if let Some(previous) = cache_guard.take() {
+            if previous.broker_addr == broker_addr {
+                let _revoked = broker.revoke_secret(&previous.lease.secret_handle);
+            }
+        }
+        // Snapshot `capability_epoch` AFTER revoking any superseded handle on the same broker so
+        // self-rotation bumps do not immediately invalidate the newly cached lease.
+        let capability_epoch = broker.epochs().current().capability_epoch;
+        *cache_guard = Some(CachedBrokeredLease {
+            broker_addr,
+            capability_epoch,
             target: normalized_target,
             lease: lease.clone(),
-        }) {
-            let _revoked = broker.revoke_secret(&previous.lease.secret_handle);
-        }
+        });
 
         Ok(lease)
     }

@@ -21,7 +21,10 @@ use super::{
     },
 };
 use crate::{
-    config::{AzureAuthKind, validate_azure_api_version, validate_raw_url_path_no_traversal},
+    config::{
+        AzureAuthKind, validate_azure_api_version, validate_base_url_security,
+        validate_raw_url_path_no_traversal,
+    },
     error::AzureError,
 };
 
@@ -58,9 +61,11 @@ pub(super) fn validate_imds_endpoint_url(raw: &str) -> Result<Url, AzureError> {
             "imds_endpoint_url must not be empty".to_owned(),
         ));
     }
-    validate_raw_url_path_no_traversal(trimmed)
+    validate_raw_url_path_no_traversal(raw)
         .map_err(|err| AzureError::Auth(format!("invalid imds_endpoint_url: {err}")))?;
     let parsed = Url::parse(trimmed)
+        .map_err(|err| AzureError::Auth(format!("invalid imds_endpoint_url: {err}")))?;
+    validate_base_url_security(&parsed)
         .map_err(|err| AzureError::Auth(format!("invalid imds_endpoint_url: {err}")))?;
     match parsed.scheme() {
         "https" => {}
@@ -106,7 +111,11 @@ pub(super) fn validate_token_resource(raw: &str) -> Result<&str, AzureError> {
                 .to_owned(),
         ));
     }
+    validate_raw_url_path_no_traversal(raw)
+        .map_err(|err| AzureError::Auth(format!("invalid Azure token_resource URL: {err}")))?;
     let parsed = Url::parse(trimmed)
+        .map_err(|err| AzureError::Auth(format!("invalid Azure token_resource URL: {err}")))?;
+    validate_base_url_security(&parsed)
         .map_err(|err| AzureError::Auth(format!("invalid Azure token_resource URL: {err}")))?;
     if parsed.scheme() != "https" || parsed.host_str().is_none() {
         return Err(AzureError::Auth(

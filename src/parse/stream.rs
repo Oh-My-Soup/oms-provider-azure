@@ -1,11 +1,5 @@
 //! Entry points for SSE and JSON responses, and the events of a stream.
 
-use std::{
-    future::{Future, poll_fn},
-    pin::pin,
-    task::Poll,
-};
-
 use oms_contracts::{ProviderEvent, ProviderTurnResult};
 use oms_provider_support::{ResponseBody, SseDecoder, SseUtf8Error, StreamHealChunk};
 use serde_json::Value;
@@ -13,10 +7,15 @@ use tokio::sync::mpsc;
 
 use super::{
     ParseContext,
+    accumulator::{OutputItemState, StreamAccumulator, StreamedTextKind},
     finish::finalize_turn,
+    gate::{
+        EventSink, GatedTurnError, GatedTurnOutput, PreDeltaEventGate, ensure_acknowledged,
+        race_receiver_closed, send_event,
+    },
     output_items::{
-        OutputItemState, ResponseObjectInput, StreamAccumulator, StreamedTextKind,
-        ingest_output_item, ingest_response_object, reasoning_item,
+        ResponseObjectInput, extract_message_refusal, ingest_output_item, ingest_response_object,
+        reasoning_item, response_is_terminal_isolated_or_failed,
     },
     stream_guards::{ActiveStreamGuards, AzureStreamGuards},
 };
@@ -26,137 +25,12 @@ use crate::{
     replay::{ReplayPayloadStore, frame_item},
 };
 
-/// Completed gated response awaiting retry/empty-completion commit before flushing terminal events.
-pub(crate) struct GatedTurnOutput {
-    pub(crate) result: ProviderTurnResult,
-    pub(crate) deferred_events: Vec<ProviderEvent>,
-    pub(crate) emitted_any_delta: bool,
-}
-
-/// Failed gated response carrying whether any observable assistant delta was already forwarded.
-pub(crate) struct GatedTurnError {
-    pub(crate) error: AzureError,
-    pub(crate) emitted_any_delta: bool,
-}
-
-/// Pre-delta event gate tracking live assistant deltas while buffering `RequestAcknowledged`
-/// and terminal turn events until either a delta streams or the retry loop commits the attempt.
-pub(super) struct PreDeltaEventGate<'a> {
-    event_tx: &'a mpsc::Sender<ProviderEvent>,
-    pending_ack: Option<ProviderEvent>,
-    deferred_terminal: Vec<ProviderEvent>,
-    emitted_any_delta: bool,
-}
-
-impl<'a> PreDeltaEventGate<'a> {
-    const fn new(event_tx: &'a mpsc::Sender<ProviderEvent>) -> Self {
-        Self {
-            event_tx,
-            pending_ack: None,
-            deferred_terminal: Vec::new(),
-            emitted_any_delta: false,
-        }
-    }
-
-    async fn send(&mut self, event: ProviderEvent) -> Result<(), AzureError> {
-        if self.event_tx.is_closed() {
-            return Err(AzureError::StreamReceiverClosed);
-        }
-        match event {
-            ProviderEvent::RequestAcknowledged { .. } => {
-                if self.emitted_any_delta {
-                    send_direct(self.event_tx, event).await?;
-                } else {
-                    self.pending_ack = Some(event);
-                }
-            }
-            ProviderEvent::TextDelta { .. }
-            | ProviderEvent::ReasoningDelta { .. }
-            | ProviderEvent::ToolCallArgumentsDelta { .. }
-            | ProviderEvent::RefusalDiagnostic { .. } => {
-                if let Some(ack) = self.pending_ack.take() {
-                    send_direct(self.event_tx, ack).await?;
-                }
-                send_direct(self.event_tx, event).await?;
-                self.emitted_any_delta = true;
-            }
-            ProviderEvent::ToolCallProposed(_)
-            | ProviderEvent::UsageUpdate(_)
-            | ProviderEvent::ReplayAttachmentProduced(_)
-            | ProviderEvent::ContinuationUpdated(_)
-            | ProviderEvent::Completed(_) => {
-                if let Some(ack) = self.pending_ack.take() {
-                    self.deferred_terminal.push(ack);
-                }
-                self.deferred_terminal.push(event);
-            }
-        }
-        Ok(())
-    }
-
-    fn into_parts(mut self) -> (bool, Vec<ProviderEvent>) {
-        if let Some(ack) = self.pending_ack.take() {
-            self.deferred_terminal.insert(0, ack);
-        }
-        (self.emitted_any_delta, self.deferred_terminal)
-    }
-}
-
-/// Sink routing emitted [`ProviderEvent`]s either directly to `mpsc::Sender` or through
-/// [`PreDeltaEventGate`].
-pub(super) enum EventSink<'a, 'b> {
-    Direct(&'a mpsc::Sender<ProviderEvent>),
-    Gated(&'a mut PreDeltaEventGate<'b>),
-}
-
-impl EventSink<'_, '_> {
-    const fn event_tx(&self) -> &mpsc::Sender<ProviderEvent> {
-        match self {
-            Self::Direct(tx) => tx,
-            Self::Gated(gate) => gate.event_tx,
-        }
-    }
-
-    fn is_closed(&self) -> bool {
-        self.event_tx().is_closed()
-    }
-
-    async fn send(&mut self, event: ProviderEvent) -> Result<(), AzureError> {
-        match self {
-            Self::Direct(tx) => send_direct(tx, event).await,
-            Self::Gated(gate) => gate.send(event).await,
-        }
-    }
-}
-
-/// Race `future` against downstream [`ProviderEvent`] receiver closure, aborting immediately
-/// with [`AzureError::StreamReceiverClosed`] if the caller drops the receiver.
-pub(crate) async fn race_receiver_closed<T>(
-    future: impl Future<Output = T>,
-    event_tx: &mpsc::Sender<ProviderEvent>,
-) -> Result<T, AzureError> {
-    if event_tx.is_closed() {
-        return Err(AzureError::StreamReceiverClosed);
-    }
-    let mut pinned_future = pin!(future);
-    let mut closed_future = pin!(event_tx.closed());
-    poll_fn(|context| {
-        if closed_future.as_mut().poll(context).is_ready() {
-            return Poll::Ready(Err(AzureError::StreamReceiverClosed));
-        }
-        if let Poll::Ready(output) = pinned_future.as_mut().poll(context) {
-            return Poll::Ready(Ok(output));
-        }
-        Poll::Pending
-    })
-    .await
-}
-
 /// Read a successful response with pre-delta event gating so benign empty completions can be
 /// retried cleanly without emitting duplicate acknowledgement or terminal events (`R9`, `R13`).
 pub(crate) async fn parse_response_gated(
     body: ResponseBody,
     ctx: &ParseContext,
+    allow_continuation: bool,
     id_alloc: &LogicalCallIdAllocator,
     event_tx: &mpsc::Sender<ProviderEvent>,
     replay_store: &dyn ReplayPayloadStore,
@@ -165,7 +39,16 @@ pub(crate) async fn parse_response_gated(
     let mut gate = PreDeltaEventGate::new(event_tx);
     let outcome = {
         let mut sink = EventSink::Gated(&mut gate);
-        parse_response_into_sink(body, ctx, id_alloc, &mut sink, replay_store, guards).await
+        parse_response_into_sink(
+            body,
+            ctx,
+            allow_continuation,
+            id_alloc,
+            &mut sink,
+            replay_store,
+            guards,
+        )
+        .await
     };
     let (emitted_any_delta, deferred_events) = gate.into_parts();
     match outcome {
@@ -184,6 +67,7 @@ pub(crate) async fn parse_response_gated(
 async fn parse_response_into_sink(
     mut body: ResponseBody,
     ctx: &ParseContext,
+    allow_continuation: bool,
     id_alloc: &LogicalCallIdAllocator,
     sink: &mut EventSink<'_, '_>,
     replay_store: &dyn ReplayPayloadStore,
@@ -196,8 +80,18 @@ async fn parse_response_into_sink(
         let json_bytes = race_receiver_closed(body.read_to_end(), sink.event_tx()).await??;
         let mut active_guards = ActiveStreamGuards::new(guards);
         let acc = read_response_body(&json_bytes, ctx, id_alloc, sink, &mut active_guards).await?;
-        active_guards.flush_detector()?;
-        return finalize_turn(acc, ctx, sink, Some(replay_store), &active_guards).await;
+        if !acc.is_isolated_or_aborted() {
+            active_guards.flush_detector()?;
+        }
+        return finalize_turn(
+            acc,
+            ctx,
+            allow_continuation,
+            sink,
+            Some(replay_store),
+            &active_guards,
+        )
+        .await;
     }
 
     let mut parser = AzureSseParser::with_stream_guards(guards);
@@ -210,7 +104,7 @@ async fn parse_response_into_sink(
         }
     }
     parser
-        .finish_into_sink(ctx, id_alloc, sink, Some(replay_store))
+        .finish_into_sink(ctx, allow_continuation, id_alloc, sink, Some(replay_store))
         .await
 }
 
@@ -228,7 +122,7 @@ pub struct AzureSseParser {
 }
 
 impl AzureSseParser {
-    /// Create a fresh incremental SSE parser with Wave 1 pass-through defaults.
+    /// Create a fresh incremental SSE parser with pass-through defaults.
     pub fn new() -> Self {
         Self::default()
     }
@@ -301,12 +195,14 @@ impl AzureSseParser {
         event_tx: &mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, AzureError> {
         let mut sink = EventSink::Direct(event_tx);
-        self.finish_into_sink(ctx, id_alloc, &mut sink, None).await
+        self.finish_into_sink(ctx, true, id_alloc, &mut sink, None)
+            .await
     }
 
     async fn finish_into_sink(
         mut self,
         ctx: &ParseContext,
+        allow_continuation: bool,
         id_alloc: &LogicalCallIdAllocator,
         sink: &mut EventSink<'_, '_>,
         replay_store: Option<&dyn ReplayPayloadStore>,
@@ -341,12 +237,22 @@ impl AzureSseParser {
             ));
         }
 
-        if let Some((active_idx, tail)) = self.guards.flush_active_healer()? {
-            apply_healed_chunk(active_idx, None, tail, &mut self.acc, sink).await?;
+        if !self.acc.is_isolated_or_aborted() {
+            if let Some((active_idx, tail)) = self.guards.flush_active_healer()? {
+                apply_healed_chunk(active_idx, None, tail, &mut self.acc, sink).await?;
+            }
+            self.guards.flush_detector()?;
         }
-        self.guards.flush_detector()?;
 
-        finalize_turn(self.acc, ctx, sink, replay_store, &self.guards).await
+        finalize_turn(
+            self.acc,
+            ctx,
+            allow_continuation,
+            sink,
+            replay_store,
+            &self.guards,
+        )
+        .await
     }
 }
 
@@ -509,11 +415,17 @@ async fn process_sse_frame(
             {
                 acc.response_id = Some(id.to_owned());
             }
+            if payload.pointer("/response/store").and_then(Value::as_bool) == Some(false) {
+                acc.is_unstored = true;
+            }
             ensure_acknowledged(acc, ctx, sink).await?;
         }
 
         "response.output_text.delta" => {
             ensure_acknowledged(acc, ctx, sink).await?;
+            if acc.is_isolated_or_aborted() {
+                return Ok(false);
+            }
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             let output_index = parse_output_index(&payload)?;
             let item_id = payload.get("item_id").and_then(Value::as_str);
@@ -554,6 +466,9 @@ async fn process_sse_frame(
 
         "response.output_text.done" => {
             ensure_acknowledged(acc, ctx, sink).await?;
+            if acc.is_isolated_or_aborted() {
+                return Ok(false);
+            }
             let output_index = parse_output_index(&payload)?;
             let item_id = payload.get("item_id").and_then(Value::as_str);
             if guards.has_healer() {
@@ -582,6 +497,9 @@ async fn process_sse_frame(
 
         "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
             ensure_acknowledged(acc, ctx, sink).await?;
+            if acc.is_isolated_or_aborted() {
+                return Ok(false);
+            }
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             if !delta.is_empty() {
                 let output_index = parse_output_index(&payload)?;
@@ -606,6 +524,9 @@ async fn process_sse_frame(
 
         "response.reasoning_summary_text.done" | "response.reasoning_text.done" => {
             ensure_acknowledged(acc, ctx, sink).await?;
+            if acc.is_isolated_or_aborted() {
+                return Ok(false);
+            }
             if let Some(full_text) = payload.get("text").and_then(Value::as_str) {
                 let output_index = parse_output_index(&payload)?;
                 let item_id = payload.get("item_id").and_then(Value::as_str);
@@ -623,9 +544,10 @@ async fn process_sse_frame(
 
         "response.refusal.delta" => {
             ensure_acknowledged(acc, ctx, sink).await?;
+            acc.had_refusal = true;
+            guards.discard_active_healer();
             if let Some(delta) = payload.get("delta").and_then(Value::as_str) {
                 acc.refusal_buf.push_str(delta);
-                acc.had_refusal = true;
             }
         }
 
@@ -636,28 +558,42 @@ async fn process_sse_frame(
                 .and_then(Value::as_str)
                 .map_or_else(|| std::mem::take(&mut acc.refusal_buf), ToOwned::to_owned);
             acc.had_refusal = true;
-            acc.refusal_emitted = true;
-            send_event(
-                sink,
-                ProviderEvent::RefusalDiagnostic {
-                    message: msg,
-                    provider_code: None,
-                },
-            )
-            .await?;
+            guards.discard_active_healer();
+            if !acc.refusal_emitted {
+                acc.refusal_emitted = true;
+                send_event(
+                    sink,
+                    ProviderEvent::RefusalDiagnostic {
+                        message: msg,
+                        provider_code: None,
+                    },
+                )
+                .await?;
+            }
         }
 
         "response.output_item.added" => {
             ensure_acknowledged(acc, ctx, sink).await?;
-            let item_id = payload.pointer("/item/id").and_then(Value::as_str);
-            let output_index = acc.resolve_index(parse_output_index(&payload)?, item_id)?;
             if let Some(item) = payload.get("item") {
+                if let Some(refusal) = extract_message_refusal(item) {
+                    acc.record_refusal_text(refusal.text.as_deref());
+                    guards.discard_active_healer();
+                    return Ok(false);
+                }
+                if acc.is_isolated_or_aborted() {
+                    return Ok(false);
+                }
+                let item_id = item.get("id").and_then(Value::as_str);
+                let output_index = acc.resolve_index(parse_output_index(&payload)?, item_id)?;
                 ingest_output_item(acc, output_index, item, id_alloc, false)?;
             }
         }
 
         "response.function_call_arguments.delta" => {
             ensure_acknowledged(acc, ctx, sink).await?;
+            if acc.is_isolated_or_aborted() {
+                return Ok(false);
+            }
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             let output_index = parse_output_index(&payload)?;
             let item_id = payload.get("item_id").and_then(Value::as_str);
@@ -679,6 +615,9 @@ async fn process_sse_frame(
 
         "response.function_call_arguments.done" => {
             ensure_acknowledged(acc, ctx, sink).await?;
+            if acc.is_isolated_or_aborted() {
+                return Ok(false);
+            }
             let output_index = parse_output_index(&payload)?;
             let item_id = payload.get("item_id").and_then(Value::as_str);
             let done_args = payload
@@ -701,6 +640,34 @@ async fn process_sse_frame(
         "response.output_item.done" => {
             ensure_acknowledged(acc, ctx, sink).await?;
             if let Some(item) = payload.get("item") {
+                if let Some(refusal) = extract_message_refusal(item) {
+                    acc.record_refusal_text(refusal.text.as_deref());
+                    guards.discard_active_healer();
+                    if !acc.refusal_emitted {
+                        let refusal_msg = refusal
+                            .text
+                            .or_else(|| {
+                                (!acc.refusal_buf.trim().is_empty())
+                                    .then(|| std::mem::take(&mut acc.refusal_buf))
+                            })
+                            .unwrap_or_else(|| "model refused request".to_owned());
+                        acc.refusal_emitted = true;
+                        send_event(
+                            sink,
+                            ProviderEvent::RefusalDiagnostic {
+                                message: refusal_msg,
+                                provider_code: None,
+                            },
+                        )
+                        .await?;
+                    }
+                    return Ok(false);
+                }
+                if acc.is_isolated_or_aborted() {
+                    guards.discard_active_healer();
+                    return Ok(false);
+                }
+
                 let item_id = item.get("id").and_then(Value::as_str);
                 let item_type = item.get("type").and_then(Value::as_str);
                 let explicit_index = parse_output_index(&payload)?;
@@ -740,16 +707,27 @@ async fn process_sse_frame(
         }
 
         "response.completed" | "response.incomplete" | "response.cancelled" => {
-            if let Some((active_idx, tail)) = guards.flush_active_healer()? {
+            let response = payload.get("response").unwrap_or(&payload);
+            let suppress_healer_flush = acc.is_isolated_or_aborted()
+                || event_type == "response.cancelled"
+                || response_is_terminal_isolated_or_failed(response);
+            if suppress_healer_flush {
+                guards.discard_active_healer();
+            } else if let Some((active_idx, tail)) = guards.flush_active_healer()? {
                 apply_healed_chunk(active_idx, None, tail, acc, sink).await?;
             }
-            let response = payload.get("response").unwrap_or(&payload);
+            let forced_status = match event_type {
+                "response.incomplete" => Some("incomplete"),
+                "response.cancelled" => Some("cancelled"),
+                _ => None,
+            };
             ingest_response_object(
                 acc,
                 ResponseObjectInput {
                     response,
                     json: trimmed,
                     emit_text_deltas: false,
+                    forced_status,
                 },
                 ctx,
                 id_alloc,
@@ -757,15 +735,11 @@ async fn process_sse_frame(
                 guards,
             )
             .await?;
-            if event_type == "response.incomplete" {
-                acc.status.get_or_insert_with(|| "incomplete".to_owned());
-            } else if event_type == "response.cancelled" {
-                acc.status = Some("cancelled".to_owned());
-            }
             return Ok(true);
         }
 
         "response.failed" => {
+            guards.discard_active_healer();
             let err_obj = payload
                 .pointer("/response/error")
                 .or_else(|| payload.get("error"));
@@ -774,6 +748,7 @@ async fn process_sse_frame(
         }
 
         "error" => {
+            guards.discard_active_healer();
             let err_obj = payload.get("error").unwrap_or(&payload);
             let (code, message) = ERROR_FORMAT.read_error(Some(err_obj), "Azure OpenAI SSE error");
             return Err(AzureError::ProviderResponseFailed { code, message });
@@ -814,8 +789,10 @@ pub async fn parse_responses_body_with_guards(
     let mut sink = EventSink::Direct(event_tx);
     let mut active_guards = ActiveStreamGuards::new(guards);
     let acc = read_response_body(json_bytes, ctx, id_alloc, &mut sink, &mut active_guards).await?;
-    active_guards.flush_detector()?;
-    finalize_turn(acc, ctx, &mut sink, None, &active_guards).await
+    if !acc.is_isolated_or_aborted() {
+        active_guards.flush_detector()?;
+    }
+    finalize_turn(acc, ctx, true, &mut sink, None, &active_guards).await
 }
 
 async fn read_response_body(
@@ -842,8 +819,10 @@ async fn read_response_body(
         return Err(AzureError::ProviderResponseFailed { code, message });
     }
 
-    let mut acc = StreamAccumulator::default();
-    acc.seen_any_event = true;
+    let mut acc = StreamAccumulator {
+        seen_any_event: true,
+        ..StreamAccumulator::default()
+    };
 
     let json = std::str::from_utf8(json_bytes).unwrap_or_default();
     ingest_response_object(
@@ -852,6 +831,7 @@ async fn read_response_body(
             response: &payload,
             json,
             emit_text_deltas: true,
+            forced_status: None,
         },
         ctx,
         id_alloc,
@@ -860,83 +840,4 @@ async fn read_response_body(
     )
     .await?;
     Ok(acc)
-}
-
-pub(super) async fn ensure_acknowledged(
-    acc: &mut StreamAccumulator,
-    ctx: &ParseContext,
-    sink: &mut EventSink<'_, '_>,
-) -> Result<(), AzureError> {
-    if !acc.acknowledged {
-        acc.acknowledged = true;
-        send_event(
-            sink,
-            ProviderEvent::RequestAcknowledged {
-                response_id: acc.response_id.clone(),
-                acknowledged_at_unix_ms: ctx.now_unix_ms,
-            },
-        )
-        .await?;
-    }
-    Ok(())
-}
-
-pub(super) async fn send_event(
-    sink: &mut EventSink<'_, '_>,
-    event: ProviderEvent,
-) -> Result<(), AzureError> {
-    sink.send(event).await
-}
-
-async fn send_direct(
-    event_tx: &mpsc::Sender<ProviderEvent>,
-    event: ProviderEvent,
-) -> Result<(), AzureError> {
-    event_tx
-        .send(event)
-        .await
-        .map_err(|_| AzureError::StreamReceiverClosed)
-}
-
-#[cfg(test)]
-mod tests {
-    use oms_contracts::{ProviderFinishReason, TokenUsage};
-
-    use super::*;
-
-    #[tokio::test]
-    async fn pre_delta_event_gate_fails_closed_when_receiver_is_closed() {
-        let (event_tx, event_rx) = mpsc::channel(4);
-        drop(event_rx);
-
-        let mut gate = PreDeltaEventGate::new(&event_tx);
-        let ack_err = gate
-            .send(ProviderEvent::RequestAcknowledged {
-                response_id: Some("resp_closed".to_owned()),
-                acknowledged_at_unix_ms: 1_700_800_000_000,
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(ack_err, AzureError::StreamReceiverClosed);
-
-        let usage_err = gate
-            .send(ProviderEvent::UsageUpdate(TokenUsage::default()))
-            .await
-            .unwrap_err();
-        assert_eq!(usage_err, AzureError::StreamReceiverClosed);
-
-        let completed_err = gate
-            .send(ProviderEvent::Completed(ProviderTurnResult {
-                response_id: Some("resp_closed".to_owned()),
-                assistant_content: Vec::new(),
-                tool_calls: Vec::new(),
-                finish_reason: ProviderFinishReason::Stop,
-                usage: TokenUsage::default(),
-                replay_attachments: Vec::new(),
-                continuation: None,
-            }))
-            .await
-            .unwrap_err();
-        assert_eq!(completed_err, AzureError::StreamReceiverClosed);
-    }
 }

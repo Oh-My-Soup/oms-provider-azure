@@ -1,6 +1,6 @@
 //! Azure `OpenAI` Responses remote compaction (`/responses/compact`), preserving encrypted
 //! compaction payloads as durable [`ReplayMode::NativeCompaction`] attachments
-//! (`[P1-04]`, RFC-0001 §4.4 Slot 1, R19, B5).
+//! (RFC-0001 §4.4 Slot 1, R19, B5).
 
 use std::collections::BTreeMap;
 
@@ -25,7 +25,7 @@ use crate::{
     },
     error::{AzureError, ERROR_FORMAT},
     parse::parse_token_usage,
-    replay::ReplayPayloadStore,
+    replay::{ReplayPayloadStore, response_output_items},
 };
 
 /// Maximum byte length of a validated compaction `operation_id` header token (`CS-37`).
@@ -161,6 +161,10 @@ pub struct AzureCompactionReplayPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
     pub replacement_history: Vec<Value>,
+    /// Exact raw `JSON` text of kept compaction items by index in `replacement_history`,
+    /// preserving encrypted compaction payloads byte-for-byte on subsequent replay.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub verbatim_items: BTreeMap<usize, String>,
     pub compaction_item: AzureCompactionItem,
 }
 
@@ -172,6 +176,8 @@ pub struct AzureCompactionResult {
     /// Filtered replacement history items (`compaction`, `compaction_summary`, and `user`/`assistant`
     /// messages) returned by `/responses/compact`.
     pub replacement_history: Vec<Value>,
+    /// Exact raw `JSON` text of kept compaction items by index in `replacement_history`.
+    pub verbatim_items: BTreeMap<usize, String>,
     /// Extracted authoritative compaction checkpoint item.
     pub compaction_item: AzureCompactionItem,
     /// Optional token usage reported by `/responses/compact`.
@@ -198,7 +204,7 @@ pub fn resolve_azure_compact_endpoint(
                 "compaction endpoint_override must not be empty when provided".to_owned(),
             ));
         }
-        validate_raw_url_path_no_traversal(trimmed)?;
+        validate_raw_url_path_no_traversal(raw_override)?;
         let parsed = Url::parse(trimmed).map_err(|err| {
             AzureError::InvalidConfig(format!("invalid compaction endpoint_override: {err}"))
         })?;
@@ -304,8 +310,9 @@ pub fn encode_azure_compaction_request(
         .or(encode_options.request_options);
 
     // Always encode full canonical history (never `previous_response_id`) for `/responses/compact`.
-    let mut full_history_opts =
-        EncodeOptions::new(encode_options.now_unix_ms).with_force_full_history_fallback(true);
+    let mut full_history_opts = EncodeOptions::new(encode_options.now_unix_ms)
+        .with_force_full_history_fallback(true)
+        .with_omit_encrypted_reasoning(encode_options.omit_encrypted_reasoning);
     if let Some(epoch) = encode_options.expected_connection_epoch {
         full_history_opts = full_history_opts.with_connection_epoch(epoch);
     }
@@ -456,19 +463,28 @@ pub fn parse_azure_compaction_response(
             )
         })?;
 
+    let raw_item_texts = std::str::from_utf8(json_bytes).map_or_default(response_output_items);
+
     let mut replacement_history: Vec<Value> = Vec::new();
+    let mut verbatim_items: BTreeMap<usize, String> = BTreeMap::new();
     let mut latest_compaction: Option<AzureCompactionItem> = None;
 
-    for item in raw_output {
+    for (raw_idx, item) in raw_output.iter().enumerate() {
         if !should_keep_compact_output_item(item) {
             continue;
         }
+        let raw_text = raw_item_texts.get(raw_idx).copied();
+        let kept_idx = replacement_history.len();
         if let Some(compaction_item) = extract_compaction_item(item) {
             latest_compaction = Some(compaction_item);
+            if let Some(exact_json) = raw_text {
+                verbatim_items.insert(kept_idx, exact_json.to_owned());
+            }
         } else if is_compaction_type(item) {
             // Malformed compaction items (for example `type: "compaction"` with missing,
-            // non-string, or empty `encrypted_content`) must never be retained in
-            // `replacement_history` or persisted into `AzureCompactionReplayPayload`.
+            // non-string, or empty `encrypted_content`, or empty `compaction_summary`) must never
+            // be retained in `replacement_history` or persisted into
+            // `AzureCompactionReplayPayload`.
             continue;
         }
         replacement_history.push(item.clone());
@@ -494,6 +510,7 @@ pub fn parse_azure_compaction_response(
             deployment_name: encoded.deployment_name.clone(),
             operation_id: encoded.operation_id.clone(),
             replacement_history: replacement_history.clone(),
+            verbatim_items: verbatim_items.clone(),
             compaction_item: compaction_item.clone(),
         };
         let bytes = serde_json::to_vec(&replay_payload)
@@ -516,6 +533,7 @@ pub fn parse_azure_compaction_response(
     Ok(AzureCompactionResult {
         response_id,
         replacement_history,
+        verbatim_items,
         compaction_item,
         usage,
         replay_attachment,
@@ -575,9 +593,21 @@ fn extract_compaction_item(item: &Value) -> Option<AzureCompactionItem> {
         "compaction_summary" => {
             let summary = item
                 .get("summary")
-                .or_else(|| item.get("text"))
                 .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| {
+                    item.get("text")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.trim().is_empty())
+                })
                 .map(ToOwned::to_owned);
+            let encrypted_content = item
+                .get("encrypted_content")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty());
+            if summary.is_none() && encrypted_content.is_none() {
+                return None;
+            }
             Some(AzureCompactionItem::CompactionSummary { id, summary })
         }
         _ => None,

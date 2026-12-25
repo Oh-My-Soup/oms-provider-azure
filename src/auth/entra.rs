@@ -20,7 +20,7 @@ use super::{
     },
 };
 use crate::{
-    config::{AzureAuthKind, validate_raw_url_path_no_traversal},
+    config::{AzureAuthKind, validate_base_url_security, validate_raw_url_path_no_traversal},
     error::AzureError,
 };
 
@@ -45,9 +45,11 @@ pub(super) fn validate_entra_authority_url(raw: &str) -> Result<Url, AzureError>
             "entra_authority_url must not be empty".to_owned(),
         ));
     }
-    validate_raw_url_path_no_traversal(trimmed)
+    validate_raw_url_path_no_traversal(raw)
         .map_err(|err| AzureError::Auth(format!("invalid entra_authority_url: {err}")))?;
     let parsed = Url::parse(trimmed)
+        .map_err(|err| AzureError::Auth(format!("invalid entra_authority_url: {err}")))?;
+    validate_base_url_security(&parsed)
         .map_err(|err| AzureError::Auth(format!("invalid entra_authority_url: {err}")))?;
     match parsed.scheme() {
         "https" => {}
