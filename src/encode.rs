@@ -22,23 +22,27 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use oms_contracts::{
-    CanonicalMessage, ConnectionEpoch, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId,
-    MessageRole, ProviderCallId, ProviderRequestPlan, ReplayCompatibilityKey, ToolDescriptor,
-    ToolResultBlock,
+    BlobRef, CacheRetention, CanonicalMessage, ConnectionEpoch, ContentBlock, ContentDigest,
+    Continuation, ExecutionOwner, LogicalCallId, MessageRole, ModelRequestOptions, ProviderCallId,
+    ProviderRequestPlan, ReplayCompatibilityKey, SamplingParams, ServiceTier, ToolDescriptor,
+    ToolOutcome, ToolResultBlock,
 };
-pub use oms_provider_support::encode_tool_outcome;
+pub use oms_provider_support::{
+    EncodedImageBlock, ImageDetail, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
+    InMemoryImagePayloadResolver, encode_tool_outcome,
+};
 use oms_provider_support::{
     MissingNativeCallId, extract_host_call_order, full_history_call_ids, has_native_call_ids,
-    join_instructions, native_call_ids, order_tool_results, resolve_request_contributions,
-    turn_local_position,
+    join_instructions, native_call_ids, order_tool_results, resolve_and_encode_image_ref,
+    resolve_request_contributions, turn_local_position,
 };
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
 
-use self::input_items::{AssistantSegment, InputItems, serialize_body};
+use self::input_items::{AssistantSegment, ImageSet, InputItems, serialize_body};
 use crate::{
     config::{
-        AzureOpenAiResponsesConfig, PROVIDER_MODULE_ID, resolve_azure_endpoint,
+        AzureOpenAiResponsesConfig, AzureServiceTier, PROVIDER_MODULE_ID, resolve_azure_endpoint,
         resolve_deployment_name,
     },
     error::{AzureError, MalformedCorrelationKind, scrub_error_label},
@@ -51,7 +55,8 @@ mod input_items;
 const INCLUDE_ENCRYPTED_REASONING: &str = "reasoning.encrypted_content";
 
 /// Options controlling request encoding (time, connection epoch fencing, forced fallback,
-/// frozen contribution lookup, and replay of encrypted reasoning).
+/// frozen contribution lookup, inline image resolution, per-request options, and replay of
+/// encrypted reasoning).
 pub struct EncodeOptions<'a> {
     pub now_unix_ms: u64,
     pub expected_connection_epoch: Option<ConnectionEpoch>,
@@ -61,6 +66,13 @@ pub struct EncodeOptions<'a> {
     /// Store with the encrypted reasoning items. Without it, the request neither asks for them nor
     /// has any.
     pub replay_store: Option<&'a dyn ReplayPayloadStore>,
+    /// Optional resolver loading raw image bytes for canonical [`ContentBlock::ImageRef`] blocks.
+    pub image_resolver: Option<&'a dyn ImagePayloadResolver>,
+    /// Optional vision detail hint forwarded on encoded `input_image` blocks.
+    pub image_detail: Option<ImageDetail>,
+    /// Optional per-request [`ModelRequestOptions`] (`ServiceTier`, `CacheRetention`,
+    /// `SamplingParams`).
+    pub request_options: Option<&'a ModelRequestOptions>,
 }
 
 impl<'a> EncodeOptions<'a> {
@@ -71,6 +83,9 @@ impl<'a> EncodeOptions<'a> {
             contribution_resolver: None,
             force_full_history_fallback: false,
             replay_store: None,
+            image_resolver: None,
+            image_detail: None,
+            request_options: None,
         }
     }
 
@@ -94,6 +109,26 @@ impl<'a> EncodeOptions<'a> {
 
     pub const fn with_replay_store(mut self, store: &'a dyn ReplayPayloadStore) -> Self {
         self.replay_store = Some(store);
+        self
+    }
+
+    /// Supply an [`ImagePayloadResolver`] used to validate and inline-encode
+    /// [`ContentBlock::ImageRef`] blocks as native `input_image` data URIs.
+    pub const fn with_image_resolver(mut self, resolver: &'a dyn ImagePayloadResolver) -> Self {
+        self.image_resolver = Some(resolver);
+        self
+    }
+
+    /// Supply an optional [`ImageDetail`] hint forwarded on encoded `input_image` blocks.
+    pub const fn with_image_detail(mut self, detail: ImageDetail) -> Self {
+        self.image_detail = Some(detail);
+        self
+    }
+
+    /// Supply per-request [`ModelRequestOptions`] (`ServiceTier`, `CacheRetention`,
+    /// `SamplingParams`).
+    pub const fn with_request_options(mut self, request_options: &'a ModelRequestOptions) -> Self {
+        self.request_options = Some(request_options);
         self
     }
 }
@@ -186,24 +221,71 @@ pub fn effective_model<'a>(
 /// - canonical tool descriptors
 /// - immutable content identity of prefix-region frozen `InjectionReceipt`s
 /// - canonical messages in `covered_entries`.
+///
+/// This is the digest of a request whose images, if any, were sent as placeholder text. The digest
+/// of a request with image data also has these images and their detail.
 pub fn compute_projection_digest(
     config: &AzureOpenAiResponsesConfig,
     plan: &ProviderRequestPlan,
     covered_entries: &[u64],
 ) -> ContentDigest {
+    let no_images = ImageSet::new();
+    compute_request_digest(
+        config,
+        plan,
+        covered_entries,
+        config.service_tier,
+        &no_images,
+        None,
+    )
+}
+
+fn compute_request_digest(
+    config: &AzureOpenAiResponsesConfig,
+    plan: &ProviderRequestPlan,
+    covered_entries: &[u64],
+    service_tier: Option<AzureServiceTier>,
+    native_images: &ImageSet,
+    image_detail: Option<ImageDetail>,
+) -> ContentDigest {
     let deployment_name = resolve_deployment_name(config, effective_model(config, plan));
+    let settings = [
+        ("deployment_name", json!(deployment_name)),
+        ("instructions_override", json!(config.instructions_override)),
+        ("reasoning_effort", json!(config.reasoning_effort)),
+        ("reasoning_summary", json!(config.reasoning_summary)),
+        ("service_tier", json!(service_tier)),
+    ];
+    // Digests are stored, so requests without image data must keep the one that they had.
+    let image_setting = (!native_images.is_empty()).then(|| {
+        let value = json!({ "detail": image_detail, "images": native_images });
+        ("native_images", value)
+    });
     oms_provider_support::compute_projection_digest(
         plan,
         covered_entries,
         &config.compatibility_key_for(effective_model(config, plan)),
-        [
-            ("deployment_name", json!(deployment_name)),
-            ("instructions_override", json!(config.instructions_override)),
-            ("reasoning_effort", json!(config.reasoning_effort)),
-            ("reasoning_summary", json!(config.reasoning_summary)),
-            ("service_tier", json!(config.service_tier)),
-        ],
+        settings.into_iter().chain(image_setting),
     )
+}
+
+fn effective_service_tier(
+    config: &AzureOpenAiResponsesConfig,
+    request_options: Option<&ModelRequestOptions>,
+) -> Option<AzureServiceTier> {
+    match request_options.map(|opts| opts.service_tier) {
+        None | Some(ServiceTier::Default) => config.service_tier,
+        Some(ServiceTier::Fast | ServiceTier::UltraFast) => Some(AzureServiceTier::Priority),
+        Some(ServiceTier::Slow) => Some(AzureServiceTier::Flex),
+    }
+}
+
+const fn wire_cache_retention(retention: CacheRetention) -> Option<&'static str> {
+    match retention {
+        CacheRetention::Default => None,
+        CacheRetention::Ephemeral => Some("in_memory"),
+        CacheRetention::Persistent => Some("24h"),
+    }
 }
 
 /// Encode a frozen [`ProviderRequestPlan`] into an Azure `OpenAI` Responses API JSON request.
@@ -218,38 +300,43 @@ pub fn encode_azure_responses_request(
 }
 
 /// Encode a frozen [`ProviderRequestPlan`] into an Azure `OpenAI` Responses API JSON request
-/// with explicit encoding options (connection epoch check, Scenario 12 fallback flag, and
-/// optional contribution resolver).
+/// with explicit encoding options (connection epoch check, Scenario 12 fallback flag,
+/// optional contribution and image resolvers, and per-request [`ModelRequestOptions`]).
 pub fn encode_azure_responses_request_with_options(
     config: &AzureOpenAiResponsesConfig,
     plan: &ProviderRequestPlan,
     options: &EncodeOptions<'_>,
 ) -> Result<EncodedResponsesRequest, AzureError> {
     config.validate()?;
+    if let Some(request_options) = options.request_options {
+        request_options.validate()?;
+    }
     let endpoint_url = resolve_azure_endpoint(config)?.to_string();
     let deployment_name = resolve_deployment_name(config, effective_model(config, plan));
+    let resolved_service_tier = effective_service_tier(config, options.request_options);
 
     let compat_key = config.compatibility_key_for(effective_model(config, plan));
     let covered_entries: Vec<u64> = plan.messages.iter().map(|msg| msg.entry_id).collect();
-    let next_projection_digest = compute_projection_digest(config, plan, &covered_entries);
 
     // Decide Valid Continuation Mode vs Canonical Full-History Fallback Mode (Scenario 12).
     let continuation_decision = if options.force_full_history_fallback {
         Err(FallbackReason::ServerRejectedContinuation)
     } else {
-        evaluate_continuation(config, plan, &compat_key, options)
+        evaluate_continuation(config, plan, &compat_key, resolved_service_tier, options)
     };
 
-    let (strategy, previous_response_id, delta_start) = match continuation_decision {
-        Ok((prev_id, start_idx)) => (
+    let (strategy, previous_response_id, delta_start, known_images) = match continuation_decision {
+        Ok(continued) => (
             RequestReplayStrategy::Continuation,
-            Some(prev_id),
-            start_idx,
+            Some(continued.response_id),
+            continued.delta_start,
+            continued.native_images,
         ),
         Err(reason) => (
             RequestReplayStrategy::CanonicalFullHistoryFallback { reason },
             None,
             0usize,
+            ImageSet::new(),
         ),
     };
 
@@ -298,7 +385,10 @@ pub fn encode_azure_responses_request_with_options(
     // Contributions other than system instructions are data from modules such as memory, so they
     // do not get the authority of the system or developer role (RFC-0001 §4.4 Slot 2). Turn-local
     // ones go after the earlier exchanges, next to the user message of the turn.
-    let mut input = InputItems::default();
+    let mut input = InputItems {
+        native_images: known_images,
+        ..InputItems::default()
+    };
     for text in &contributions.prefix {
         input.push_user_text(text);
     }
@@ -311,11 +401,16 @@ pub fn encode_azure_responses_request_with_options(
     let (earlier, current) = new
         .split_at_checked(turn_local_position(new))
         .unwrap_or((new, &[]));
+    let media_ctx = ImageEncodeContext {
+        resolver: options.image_resolver,
+        detail: options.image_detail,
+    };
     encode_message_slice(
         earlier,
         &call_id_by_logical,
         last_call_order(known),
         &reasoning_items,
+        media_ctx,
         &mut input,
     )?;
     for text in &contributions.turn_local {
@@ -326,8 +421,18 @@ pub fn encode_azure_responses_request_with_options(
         &call_id_by_logical,
         last_call_order(earlier),
         &reasoning_items,
+        media_ctx,
         &mut input,
     )?;
+
+    let next_projection_digest = compute_request_digest(
+        config,
+        plan,
+        &covered_entries,
+        resolved_service_tier,
+        &input.native_images,
+        options.image_detail,
+    );
 
     // Build Azure OpenAI Responses request body.
     let mut body = Map::new();
@@ -341,8 +446,27 @@ pub fn encode_azure_responses_request_with_options(
     if let Some(prev_id) = previous_response_id {
         body.insert("previous_response_id".to_owned(), Value::String(prev_id));
     }
-    if let Some(max_tokens) = config.max_output_tokens {
+    let effective_max_output_tokens = options
+        .request_options
+        .and_then(|opts| opts.sampling.as_ref())
+        .and_then(SamplingParams::max_output_tokens)
+        .or(config.max_output_tokens);
+    if let Some(max_tokens) = effective_max_output_tokens {
         body.insert("max_output_tokens".to_owned(), json!(max_tokens));
+    }
+    if let Some(sampling) = options
+        .request_options
+        .and_then(|opts| opts.sampling.as_ref())
+    {
+        if let Some(temperature) = sampling.temperature() {
+            body.insert("temperature".to_owned(), json!(temperature));
+        }
+        if let Some(top_p) = sampling.top_p() {
+            body.insert("top_p".to_owned(), json!(top_p));
+        }
+        // Azure OpenAI Responses API does not support top-level `top_k` or `stop`;
+        // omit both rather than sending unsupported top-level parameters while still
+        // validating them above via `ModelRequestOptions::validate()`.
     }
     if let Some(store) = config.store_responses {
         body.insert("store".to_owned(), Value::Bool(store));
@@ -367,7 +491,7 @@ pub fn encode_azure_responses_request_with_options(
             body.insert("include".to_owned(), json!([INCLUDE_ENCRYPTED_REASONING]));
         }
     }
-    if let Some(tier) = config.service_tier {
+    if let Some(tier) = resolved_service_tier {
         body.insert(
             "service_tier".to_owned(),
             Value::String(tier.as_wire_str().to_owned()),
@@ -377,6 +501,15 @@ pub fn encode_azure_responses_request_with_options(
         body.insert(
             "prompt_cache_key".to_owned(),
             Value::String(routing_key.as_str().to_owned()),
+        );
+    }
+    if let Some(retention) = options
+        .request_options
+        .and_then(|opts| wire_cache_retention(opts.cache_retention))
+    {
+        body.insert(
+            "prompt_cache_retention".to_owned(),
+            Value::String(retention.to_owned()),
         );
     }
     if !plan.tools.is_empty() {
@@ -397,12 +530,20 @@ pub fn encode_azure_responses_request_with_options(
     })
 }
 
+/// A valid continuation: what the server has, and where the new messages start.
+struct ContinuedResponse {
+    response_id: String,
+    delta_start: usize,
+    native_images: ImageSet,
+}
+
 fn evaluate_continuation(
     config: &AzureOpenAiResponsesConfig,
     plan: &ProviderRequestPlan,
     compat_key: &ReplayCompatibilityKey,
+    service_tier: Option<AzureServiceTier>,
     options: &EncodeOptions<'_>,
-) -> Result<(String, usize), FallbackReason> {
+) -> Result<ContinuedResponse, FallbackReason> {
     let cont = plan
         .continuation
         .as_ref()
@@ -453,10 +594,8 @@ fn evaluate_continuation(
         }
     }
 
-    let expected_prefix_digest = compute_projection_digest(config, plan, &cont.acknowledged_input);
-    if cont.projection_digest != expected_prefix_digest {
-        return Err(FallbackReason::ProjectionDigestMismatch);
-    }
+    let native_images = continued_images(config, plan, cont, service_tier, options)
+        .ok_or(FallbackReason::ProjectionDigestMismatch)?;
 
     let mut delta_start = cont.acknowledged_input.len();
     let last_ack_is_assistant = plan
@@ -490,7 +629,79 @@ fn evaluate_continuation(
         return Err(FallbackReason::MissingNativeCallId);
     }
 
-    Ok((prev_id.to_owned(), delta_start))
+    Ok(ContinuedResponse {
+        response_id: prev_id.to_owned(),
+        delta_start,
+        native_images,
+    })
+}
+
+/// Images that the server has as data from the acknowledged messages of `continuation`.
+///
+/// Returns `None` when a request with these messages would now differ from what the server has,
+/// for example because an image is available that was sent as placeholder text.
+fn continued_images(
+    config: &AzureOpenAiResponsesConfig,
+    plan: &ProviderRequestPlan,
+    continuation: &Continuation,
+    service_tier: Option<AzureServiceTier>,
+    options: &EncodeOptions<'_>,
+) -> Option<ImageSet> {
+    let is_unchanged = |native_images: &ImageSet| {
+        let digest = compute_request_digest(
+            config,
+            plan,
+            &continuation.acknowledged_input,
+            service_tier,
+            native_images,
+            options.image_detail,
+        );
+        digest == continuation.projection_digest
+    };
+    let mut native_images = match options.image_resolver {
+        Some(_) => sent_images(plan.messages.get(..continuation.acknowledged_input.len())?),
+        None => ImageSet::new(),
+    };
+    if is_unchanged(&native_images) {
+        return Some(native_images);
+    }
+
+    // Loading all earlier images is slow, so it is only done when the server lacks one of them.
+    let media_ctx = ImageEncodeContext {
+        resolver: options.image_resolver,
+        detail: options.image_detail,
+    };
+    let image_count = native_images.len();
+    native_images.retain(|(blob_ref, media_type)| {
+        matches!(
+            encode_image_ref(blob_ref, media_type, media_ctx),
+            Ok(Some(_))
+        )
+    });
+    (native_images.len() < image_count && is_unchanged(&native_images)).then_some(native_images)
+}
+
+/// The images that a request with `messages` has, as data or as placeholder text.
+fn sent_images(messages: &[CanonicalMessage]) -> ImageSet {
+    messages
+        .iter()
+        .filter(|message| message.role != MessageRole::Assistant)
+        .flat_map(|message| &message.content)
+        .flat_map(|block| match block {
+            ContentBlock::ToolResult(ToolResultBlock {
+                outcome: ToolOutcome::Completed { output },
+                ..
+            }) => output.content_blocks.as_slice(),
+            block => std::slice::from_ref(block),
+        })
+        .filter_map(|block| match block {
+            ContentBlock::ImageRef {
+                blob_ref,
+                media_type,
+            } => Some((blob_ref.clone(), media_type.clone())),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Map a canonical [`ToolDescriptor`] to an Azure `OpenAI` Responses function tool definition.
@@ -513,11 +724,117 @@ fn last_call_order(messages: &[CanonicalMessage]) -> Vec<(LogicalCallId, Option<
         .map_or_default(extract_host_call_order)
 }
 
+#[derive(Clone, Copy)]
+struct ImageEncodeContext<'a> {
+    resolver: Option<&'a dyn ImagePayloadResolver>,
+    detail: Option<ImageDetail>,
+}
+
+/// Encode an image as data and note it in `native_images`, or else as placeholder text.
+fn encode_image_part(
+    blob_ref: &BlobRef,
+    media_type: &str,
+    media_ctx: ImageEncodeContext<'_>,
+    native_images: &mut ImageSet,
+) -> Result<Value, AzureError> {
+    let Some(encoded) = encode_image_ref(blob_ref, media_type, media_ctx)? else {
+        return Ok(json!({
+            "type": "input_text",
+            "text": format!("[image_ref: {media_type} {blob_ref}]"),
+        }));
+    };
+    native_images.insert((blob_ref.clone(), media_type.to_owned()));
+    Ok(encoded.to_openai_responses_input_image_block())
+}
+
+fn encode_image_ref(
+    blob_ref: &BlobRef,
+    media_type: &str,
+    media_ctx: ImageEncodeContext<'_>,
+) -> Result<Option<EncodedImageBlock>, AzureError> {
+    let Some(resolver) = media_ctx.resolver else {
+        return Ok(None);
+    };
+    match resolve_and_encode_image_ref(blob_ref, media_type, resolver, media_ctx.detail) {
+        Ok(encoded) => Ok(Some(encoded)),
+        Err(ImageEncodeError::DigestMismatch(mismatch)) => Err(AzureError::ImageEncode(
+            ImageEncodeError::DigestMismatch(mismatch),
+        )),
+        Err(
+            ImageEncodeError::MissingPayload { .. }
+            | ImageEncodeError::EmptyPayload { .. }
+            | ImageEncodeError::PayloadTooLarge { .. }
+            | ImageEncodeError::UnsupportedMediaType { .. }
+            | ImageEncodeError::NotContentAddressed { .. },
+        ) => Ok(None),
+    }
+}
+
+fn encode_tool_result_output(
+    outcome: &ToolOutcome,
+    media_ctx: ImageEncodeContext<'_>,
+    native_images: &mut ImageSet,
+) -> Result<Value, AzureError> {
+    if let ToolOutcome::Completed { output } = outcome {
+        let has_image = output
+            .content_blocks
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ImageRef { .. }));
+        if has_image && media_ctx.resolver.is_some() {
+            let mut parts = Vec::new();
+            let mut resolved_any_image = false;
+            for block in &output.content_blocks {
+                match block {
+                    ContentBlock::Text { text } if !text.is_empty() => {
+                        parts.push(json!({ "type": "input_text", "text": text }));
+                    }
+                    ContentBlock::ImageRef {
+                        blob_ref,
+                        media_type,
+                    } => {
+                        let part =
+                            encode_image_part(blob_ref, media_type, media_ctx, native_images)?;
+                        resolved_any_image |=
+                            part.get("type").and_then(Value::as_str) == Some("input_image");
+                        parts.push(part);
+                    }
+                    ContentBlock::ArtifactRef {
+                        blob_ref,
+                        media_type,
+                        label,
+                    } => {
+                        let display = label.as_deref().unwrap_or(blob_ref.as_str());
+                        parts.push(json!({
+                            "type": "input_text",
+                            "text": format!("[artifact: {display} ({media_type})]"),
+                        }));
+                    }
+                    ContentBlock::Redacted { reason, .. } => {
+                        parts.push(json!({
+                            "type": "input_text",
+                            "text": format!("[redacted: {reason}]"),
+                        }));
+                    }
+                    ContentBlock::Text { .. }
+                    | ContentBlock::Reasoning { .. }
+                    | ContentBlock::ToolCall(_)
+                    | ContentBlock::ToolResult(_) => {}
+                }
+            }
+            if resolved_any_image {
+                return Ok(Value::Array(parts));
+            }
+        }
+    }
+    Ok(Value::String(encode_tool_outcome(outcome)))
+}
+
 fn encode_message_slice(
     messages: &[CanonicalMessage],
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
     mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>)>,
     reasoning_items: &HashMap<String, String>,
+    media_ctx: ImageEncodeContext<'_>,
     input: &mut InputItems,
 ) -> Result<(), AzureError> {
     let mut idx = 0;
@@ -548,10 +865,12 @@ fn encode_message_slice(
                             blob_ref,
                             media_type,
                         } => {
-                            content_parts.push(json!({
-                                "type": "input_text",
-                                "text": format!("[image_ref: {media_type} {blob_ref}]"),
-                            }));
+                            content_parts.push(encode_image_part(
+                                blob_ref,
+                                media_type,
+                                media_ctx,
+                                &mut input.native_images,
+                            )?);
                         }
                         ContentBlock::ArtifactRef {
                             blob_ref,
@@ -589,7 +908,8 @@ fn encode_message_slice(
                         &inline_tool_results,
                         call_id_by_logical,
                         &expected_call_order,
-                        &mut input.items,
+                        media_ctx,
+                        input,
                     )?;
                 }
                 idx += 1;
@@ -659,7 +979,8 @@ fn encode_message_slice(
                     &grouped_results,
                     call_id_by_logical,
                     &expected_call_order,
-                    &mut input.items,
+                    media_ctx,
+                    input,
                 )?;
                 expected_call_order.clear();
             }
@@ -673,7 +994,8 @@ fn emit_ordered_tool_results(
     results: &[&ToolResultBlock],
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
     expected_call_order: &[(LogicalCallId, Option<ProviderCallId>)],
-    out_items: &mut Vec<Value>,
+    media_ctx: ImageEncodeContext<'_>,
+    input: &mut InputItems,
 ) -> Result<(), AzureError> {
     let ordered = order_tool_results(results, call_id_by_logical, expected_call_order).map_err(
         |MissingNativeCallId { result }| AzureError::MalformedNativeCorrelation {
@@ -689,10 +1011,12 @@ fn emit_ordered_tool_results(
     )?;
 
     for (native_id, result) in ordered {
-        out_items.push(json!({
+        let output =
+            encode_tool_result_output(&result.outcome, media_ctx, &mut input.native_images)?;
+        input.items.push(json!({
             "type": "function_call_output",
             "call_id": native_id,
-            "output": encode_tool_outcome(&result.outcome),
+            "output": output,
         }));
     }
 

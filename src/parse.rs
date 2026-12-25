@@ -19,10 +19,10 @@ mod slot;
 mod stream;
 
 pub use finish::build_replay_attachments;
-pub(crate) use stream::parse_response;
 pub use stream::{
     AzureSseParser, parse_responses_body, parse_responses_chunks, parse_responses_stream,
 };
+pub(crate) use stream::{parse_response_gated, race_receiver_closed};
 
 /// Contextual metadata needed to mint durable [`oms_contracts::ReplayAttachment`]s and ephemeral
 /// [`oms_contracts::Continuation`]s during response parsing.

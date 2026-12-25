@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 
 use oms_contracts::{ProviderCallId, ProviderEvent, ProviderItemId, TokenUsage};
+use oms_provider_support::retry::EventGate;
 use serde_json::Value;
-use tokio::sync::mpsc;
 
 pub(super) use super::slot::{
     OutputItemKind, OutputItemState, OutputItemTarget, OutputSlotKey, PendingFunctionCall,
@@ -382,7 +382,7 @@ pub(super) async fn ingest_response_object(
     json: &str,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    sink: &mut EventGate<'_>,
     emit_text_deltas: bool,
 ) -> Result<(), AzureError> {
     if let Some(id) = response
@@ -392,7 +392,7 @@ pub(super) async fn ingest_response_object(
     {
         acc.response_id = Some(id.to_owned());
     }
-    ensure_acknowledged(acc, ctx, event_tx).await?;
+    ensure_acknowledged(acc, ctx, sink).await?;
 
     if let Some(status) = response.get("status").and_then(Value::as_str) {
         acc.status = Some(status.to_owned());
@@ -470,7 +470,7 @@ pub(super) async fn ingest_response_object(
                             if !acc.refusal_emitted {
                                 acc.refusal_emitted = true;
                                 send_event(
-                                    event_tx,
+                                    sink,
                                     ProviderEvent::RefusalDiagnostic {
                                         message: refusal_msg,
                                         provider_code: None,
@@ -547,7 +547,7 @@ pub(super) async fn ingest_response_object(
                     if emit_text_deltas && !existed_before && !text.is_empty() =>
                 {
                     send_event(
-                        event_tx,
+                        sink,
                         ProviderEvent::TextDelta {
                             delta: text.clone(),
                         },
