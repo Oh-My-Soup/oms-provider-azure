@@ -349,6 +349,44 @@ async fn apply_healed_chunk(
     Ok(())
 }
 
+/// Store the item of an `output_item` event in the slot that the event names.
+///
+/// Returns the item's kind and slot, or `None` when the event has no item of a supported type.
+fn ingest_item_event<'a>(
+    acc: &mut StreamAccumulator,
+    payload: &'a Value,
+    id_alloc: &LogicalCallIdAllocator,
+    is_final: bool,
+) -> Result<Option<(OutputItemKind<'a>, OutputSlotKey)>, AzureError> {
+    let Some(item) = payload.get("item") else {
+        return Ok(None);
+    };
+    let Some(kind) = item_kind(item) else {
+        return Ok(None);
+    };
+
+    let output_index = parse_output_index(payload)?;
+    let item_id = parse_item_id_for_kind(item.get("id").and_then(Value::as_str), kind)?;
+    let call_id = (kind == OutputItemKind::FunctionCall)
+        .then(|| item.get("call_id").and_then(Value::as_str))
+        .flatten();
+    let slot_key = acc.resolve_item_key(kind, output_index, item_id.as_ref(), call_id)?;
+
+    ingest_output_item(
+        acc,
+        OutputItemTarget {
+            slot_key,
+            event_output_index: output_index,
+            kind,
+            item_id: item_id.as_ref(),
+            is_final,
+        },
+        item,
+        id_alloc,
+    )?;
+    Ok(Some((kind, slot_key)))
+}
+
 /// Apply one frame. Returns `true` when the response is complete.
 async fn process_sse_frame(
     sse_event_name: Option<&str>,
@@ -595,28 +633,7 @@ async fn process_sse_frame(
                 if acc.is_isolated_or_aborted() {
                     return Ok(false);
                 }
-                if let Some(kind) = item_kind(item) {
-                    let output_index = parse_output_index(&payload)?;
-                    let item_id =
-                        parse_item_id_for_kind(item.get("id").and_then(Value::as_str), kind)?;
-                    let call_id = (kind == OutputItemKind::FunctionCall)
-                        .then(|| item.get("call_id").and_then(Value::as_str))
-                        .flatten();
-                    let target_key =
-                        acc.resolve_item_key(kind, output_index, item_id.as_ref(), call_id)?;
-                    ingest_output_item(
-                        acc,
-                        OutputItemTarget {
-                            slot_key: target_key,
-                            event_output_index: output_index,
-                            kind,
-                            item_id: item_id.as_ref(),
-                            is_final: false,
-                        },
-                        item,
-                        id_alloc,
-                    )?;
-                }
+                ingest_item_event(acc, &payload, id_alloc, false)?;
             }
         }
 
@@ -688,73 +705,73 @@ async fn process_sse_frame(
 
         "response.output_item.done" => {
             ensure_acknowledged(acc, ctx, sink).await?;
-            if let Some(item) = payload.get("item") {
-                if let Some(refusal) = extract_message_refusal(item) {
-                    acc.record_refusal_text(refusal.text.as_deref());
-                    guards.discard_active_healer();
-                    if !acc.refusal_emitted {
-                        let refusal_msg = refusal
-                            .text
-                            .or_else(|| {
-                                (!acc.refusal_buf.trim().is_empty())
-                                    .then(|| std::mem::take(&mut acc.refusal_buf))
-                            })
-                            .unwrap_or_else(|| "model refused request".to_owned());
-                        acc.refusal_emitted = true;
-                        send_event(
-                            sink,
-                            ProviderEvent::RefusalDiagnostic {
-                                message: refusal_msg,
-                                provider_code: None,
-                            },
-                        )
-                        .await?;
-                    }
-                    return Ok(false);
+            let Some(item) = payload.get("item") else {
+                return Ok(false);
+            };
+            if let Some(refusal) = extract_message_refusal(item) {
+                acc.record_refusal_text(refusal.text.as_deref());
+                guards.discard_active_healer();
+                if !acc.refusal_emitted {
+                    let refusal_msg = refusal
+                        .text
+                        .or_else(|| {
+                            (!acc.refusal_buf.trim().is_empty())
+                                .then(|| std::mem::take(&mut acc.refusal_buf))
+                        })
+                        .unwrap_or_else(|| "model refused request".to_owned());
+                    acc.refusal_emitted = true;
+                    send_event(
+                        sink,
+                        ProviderEvent::RefusalDiagnostic {
+                            message: refusal_msg,
+                            provider_code: None,
+                        },
+                    )
+                    .await?;
                 }
-                if acc.is_isolated_or_aborted() {
-                    guards.discard_active_healer();
-                    return Ok(false);
-                }
+                return Ok(false);
+            }
+            if acc.is_isolated_or_aborted() {
+                guards.discard_active_healer();
+                return Ok(false);
+            }
 
-                if let Some(kind) = item_kind(item) {
-                    let output_index = parse_output_index(&payload)?;
-                    let item_id =
-                        parse_item_id_for_kind(item.get("id").and_then(Value::as_str), kind)?;
-                    let call_id = (kind == OutputItemKind::FunctionCall)
-                        .then(|| item.get("call_id").and_then(Value::as_str))
-                        .flatten();
-                    let target_key =
-                        acc.resolve_item_key(kind, output_index, item_id.as_ref(), call_id)?;
-                    if kind == OutputItemKind::Text
-                        && guards.has_healer()
-                        && guards.was_text_item_healed(target_key)
-                    {
-                        guards
-                            .flush_healed_item_into_sink(acc, target_key, item_id.as_ref(), sink)
-                            .await?;
-                        acc.close_healed_text_item(target_key, item_id.as_ref());
-                    } else {
-                        ingest_output_item(
-                            acc,
-                            OutputItemTarget {
-                                slot_key: target_key,
-                                event_output_index: output_index,
-                                kind,
-                                item_id: item_id.as_ref(),
-                                is_final: true,
-                            },
-                            item,
-                            id_alloc,
-                        )?;
-                        guards
-                            .finalize_ingested_item(acc, kind, target_key, false, sink)
-                            .await?;
-                        if kind == OutputItemKind::Reasoning {
-                            if let Some(item_json) = frame_item(trimmed) {
-                                acc.keep_signed_item(target_key, item_json);
-                            }
-                        }
+            let Some(kind) = item_kind(item) else {
+                return Ok(false);
+            };
+            let output_index = parse_output_index(&payload)?;
+            let item_id = parse_item_id_for_kind(item.get("id").and_then(Value::as_str), kind)?;
+            let call_id = (kind == OutputItemKind::FunctionCall)
+                .then(|| item.get("call_id").and_then(Value::as_str))
+                .flatten();
+            let target_key = acc.resolve_item_key(kind, output_index, item_id.as_ref(), call_id)?;
+            if kind == OutputItemKind::Text
+                && guards.has_healer()
+                && guards.was_text_item_healed(target_key)
+            {
+                guards
+                    .flush_healed_item_into_sink(acc, target_key, item_id.as_ref(), sink)
+                    .await?;
+                acc.close_healed_text_item(target_key, item_id.as_ref());
+            } else {
+                ingest_output_item(
+                    acc,
+                    OutputItemTarget {
+                        slot_key: target_key,
+                        event_output_index: output_index,
+                        kind,
+                        item_id: item_id.as_ref(),
+                        is_final: true,
+                    },
+                    item,
+                    id_alloc,
+                )?;
+                guards
+                    .finalize_ingested_item(acc, kind, target_key, false, sink)
+                    .await?;
+                if kind == OutputItemKind::Reasoning {
+                    if let Some(item_json) = frame_item(trimmed) {
+                        acc.keep_signed_item(target_key, item_json);
                     }
                 }
             }
