@@ -41,7 +41,9 @@ use std::{
 
 use oms_contracts::{CredentialScope, ProviderAccountAffinity, RedirectPolicy, SecretHandleId};
 use oms_sdk::{Clock, SystemClock};
-use oms_security_runtime::{BrokerSecretEntry, ScopedHttpCredentialBroker, canonical_origin};
+use oms_security_runtime::{
+    BrokerSecretEntry, ScopedHttpCredentialBroker, canonical_origin, parse_canonical_origin,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use url::Url;
@@ -468,7 +470,9 @@ impl AzureBrokerTarget {
         self
     }
 
-    fn validate(&self) -> Result<(), AzureError> {
+    fn normalized(&self) -> Result<Self, AzureError> {
+        let allowed_origin =
+            parse_canonical_origin(&self.allowed_origin).map_err(AzureError::Broker)?;
         match &self.max_redirect_policy {
             RedirectPolicy::DenyAll | RedirectPolicy::SameOriginOnly => {}
             RedirectPolicy::AllowListedOrigins { .. } => {
@@ -483,7 +487,43 @@ impl AzureBrokerTarget {
                 "Azure broker target requires at least one allowed HTTP method".to_owned(),
             ));
         }
-        Ok(())
+
+        let mut allowed_path_prefixes = Vec::with_capacity(self.allowed_path_prefixes.len());
+        for prefix in &self.allowed_path_prefixes {
+            if !prefix.starts_with('/') {
+                return Err(AzureError::InvalidConfig(format!(
+                    "Azure broker target allowed path prefix `{prefix}` must start with '/'"
+                )));
+            }
+            allowed_path_prefixes.push(prefix.clone());
+        }
+        allowed_path_prefixes.sort();
+        allowed_path_prefixes.dedup();
+
+        let mut allowed_methods = Vec::with_capacity(self.allowed_methods.len());
+        for method in &self.allowed_methods {
+            let trimmed = method.trim();
+            if trimmed.is_empty()
+                || trimmed
+                    .bytes()
+                    .any(|byte| byte <= 0x20 || byte == 0x7F || !byte.is_ascii())
+            {
+                return Err(AzureError::InvalidConfig(format!(
+                    "Azure broker target contains invalid HTTP method `{method}`"
+                )));
+            }
+            allowed_methods.push(trimmed.to_ascii_uppercase());
+        }
+        allowed_methods.sort();
+        allowed_methods.dedup();
+
+        Ok(Self {
+            allowed_origin,
+            allowed_path_prefixes,
+            allowed_methods,
+            account_affinity: self.account_affinity.clone(),
+            max_redirect_policy: self.max_redirect_policy.clone(),
+        })
     }
 }
 
@@ -536,11 +576,16 @@ impl AzureBrokeredCredential {
 }
 
 /// Transient internal raw credential destroyed & zeroized immediately after broker registration.
-pub(super) struct ResolvedRawCredential {
-    pub(super) secret: ZeroizingSecret,
-    pub(super) auth_kind: AzureAuthKind,
-    pub(super) source: AzureCredentialSource,
-    pub(super) expires_at_unix_ms: Option<u64>,
+struct ResolvedRawCredential {
+    secret: ZeroizingSecret,
+    auth_kind: AzureAuthKind,
+    source: AzureCredentialSource,
+    expires_at_unix_ms: Option<u64>,
+}
+
+struct CachedBrokeredLease {
+    target: AzureBrokerTarget,
+    lease: AzureBrokeredCredential,
 }
 
 /// Native 4-tier Azure Entra ID & API-key authentication chain registering resolved secrets
@@ -550,7 +595,7 @@ pub struct AzureAuthChain {
     env: Arc<dyn AzureEnvSource>,
     clock: Arc<dyn Clock>,
     cli_runner: Arc<dyn AzureCliRunner>,
-    cached: Mutex<Option<AzureBrokeredCredential>>,
+    cached: Mutex<Option<CachedBrokeredLease>>,
 }
 
 #[expect(
@@ -649,12 +694,16 @@ impl AzureAuthChain {
     /// Revoke any currently cached broker handle and clear the cached lease.
     pub async fn invalidate(&self, broker: &ScopedHttpCredentialBroker) -> bool {
         let previous = self.cached.lock().await.take();
-        previous.is_some_and(|lease| broker.revoke_secret(&lease.secret_handle))
+        previous.is_some_and(|cached| broker.revoke_secret(&cached.lease.secret_handle))
     }
 
     /// Inspect the currently cached opaque lease metadata without triggering refresh.
     pub async fn cached_credential(&self) -> Option<AzureBrokeredCredential> {
-        self.cached.lock().await.clone()
+        self.cached
+            .lock()
+            .await
+            .as_ref()
+            .map(|cached| cached.lease.clone())
     }
 
     async fn resolve_internal(
@@ -663,27 +712,27 @@ impl AzureAuthChain {
         target: &AzureBrokerTarget,
         force: bool,
     ) -> Result<AzureBrokeredCredential, AzureError> {
-        target.validate()?;
+        let normalized_target = target.normalized()?;
         let mut cache_guard = self.cached.lock().await;
         let now_unix_ms = self.clock.now_unix_ms();
 
         if !force {
             if let Some(ref existing) = *cache_guard {
-                if existing.target_origin == target.allowed_origin
-                    && existing.account_affinity == target.account_affinity
-                    && existing.is_fresh_at(now_unix_ms)
-                {
-                    return Ok(existing.clone());
+                if existing.target == normalized_target && existing.lease.is_fresh_at(now_unix_ms) {
+                    return Ok(existing.lease.clone());
                 }
             }
         }
 
         let resolved = self.acquire_raw_credential(broker, now_unix_ms).await?;
-        let lease = self.register_in_broker(broker, target, &resolved)?;
+        let lease = self.register_in_broker(broker, &normalized_target, &resolved)?;
         drop(resolved);
 
-        if let Some(previous) = cache_guard.replace(lease.clone()) {
-            let _revoked = broker.revoke_secret(&previous.secret_handle);
+        if let Some(previous) = cache_guard.replace(CachedBrokeredLease {
+            target: normalized_target,
+            lease: lease.clone(),
+        }) {
+            let _revoked = broker.revoke_secret(&previous.lease.secret_handle);
         }
 
         Ok(lease)

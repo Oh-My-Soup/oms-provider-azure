@@ -39,7 +39,8 @@ use oms_provider_support::{
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
 
-use self::input_items::{AssistantSegment, InputItems, serialize_body};
+pub(crate) use self::input_items::serialize_body;
+use self::input_items::{AssistantSegment, InputItems};
 use crate::{
     config::{
         AzureOpenAiResponsesConfig, AzureServiceTier, PROVIDER_MODULE_ID, resolve_azure_endpoint,
@@ -49,7 +50,7 @@ use crate::{
     replay::{ReplayPayloadStore, load_reasoning_items},
 };
 
-pub(crate) mod input_items;
+mod input_items;
 
 /// Value of `include` that asks for encrypted reasoning.
 const INCLUDE_ENCRYPTED_REASONING: &str = "reasoning.encrypted_content";

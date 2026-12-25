@@ -94,9 +94,14 @@ impl AzureCliRunner for TokioAzureCliRunner {
                 read_bounded_pipe(stdout_pipe.as_mut()),
                 read_bounded_pipe(stderr_pipe.as_mut()),
             )?;
-            Ok::<(std::process::ExitStatus, Vec<u8>, Vec<u8>), std::io::Error>((
-                status, stdout, stderr,
-            ))
+            Ok::<
+                (
+                    std::process::ExitStatus,
+                    Zeroizing<Vec<u8>>,
+                    Zeroizing<Vec<u8>>,
+                ),
+                std::io::Error,
+            >((status, stdout, stderr))
         };
 
         let (status, stdout, stderr) = match tokio::time::timeout(timeout, wait_fut).await {
@@ -121,8 +126,8 @@ impl AzureCliRunner for TokioAzureCliRunner {
         Ok(AzureCliOutput {
             success: status.success(),
             exit_code: status.code(),
-            stdout: Zeroizing::new(stdout),
-            stderr,
+            stdout,
+            stderr: stderr.as_slice().to_vec(),
         })
     }
 }
@@ -160,15 +165,15 @@ fn spawn_direct_cli(program: &str, args: &[String]) -> Result<tokio::process::Ch
 
 async fn read_bounded_pipe(
     pipe: Option<&mut (impl AsyncRead + Unpin)>,
-) -> std::io::Result<Vec<u8>> {
-    let mut out = Vec::new();
+) -> std::io::Result<Zeroizing<Vec<u8>>> {
+    let mut out = Zeroizing::new(Vec::new());
     if let Some(reader) = pipe {
         reader
             .take(MAX_CLI_OUTPUT_BYTES.saturating_add(1))
             .read_to_end(&mut out)
             .await?;
     }
-    if (out.len() as u64) > MAX_CLI_OUTPUT_BYTES {
+    if !u64::try_from(out.len()).is_ok_and(|len| len <= MAX_CLI_OUTPUT_BYTES) {
         return Err(std::io::Error::other(format!(
             "Azure CLI output exceeded {MAX_CLI_OUTPUT_BYTES} bytes"
         )));

@@ -16,16 +16,16 @@ use std::{
 use async_trait::async_trait;
 use oms_contracts::{
     AttemptId, AuthorizationDomain, BranchId, CanonicalMessage, ContentBlock, ContentDigest,
-    HttpBrokerRequest, MessageRole, ProviderAccountAffinity, ProviderRequestPlan, RedirectPolicy,
-    RunId, SecretHandleId, SessionId, TurnId,
+    CredentialScope, HttpBrokerRequest, MessageRole, ProviderAccountAffinity, ProviderRequestPlan,
+    RedirectPolicy, RunId, SecretHandleId, SessionId, TurnId,
 };
 use oms_provider_azure::{
     AzureAuthChain, AzureAuthChainConfig, AzureAuthKind, AzureBrokerTarget, AzureCliOutput,
     AzureCliRunner, AzureCredentialSource, AzureError, AzureManagedIdentitySelector,
     AzureOpenAiResponsesConfig, AzureOpenAiResponsesProvider, Clock, ENV_AZURE_CLIENT_ID,
     ENV_AZURE_CLIENT_SECRET, ENV_AZURE_OPENAI_API_KEY, ENV_AZURE_OPENAI_BEARER_TOKEN,
-    ENV_AZURE_OPENAI_ENTRA_TOKEN, ENV_AZURE_TENANT_ID, FixedClock, MapEnvSource, SystemClock,
-    ZeroizingSecret,
+    ENV_AZURE_OPENAI_ENTRA_TOKEN, ENV_AZURE_TENANT_ID, FixedClock, MapEnvSource,
+    PROVIDER_MODULE_ID, SystemClock, ZeroizingSecret,
 };
 use oms_sdk::{HttpCredentialBroker as _, Provider, SdkError};
 use oms_security_runtime::{LiveEpochFence, ScopedHttpCredentialBroker, StreamingLiteralRedactor};
@@ -1021,12 +1021,9 @@ async fn real_azure_cli_subprocess_enforces_bounded_timeout_and_reaps_child() {
 
     let runner = TokioAzureCliRunner;
     let started = tokio::time::Instant::now();
+    // Invoke `sleep` directly without `/bin/sh` so Ubuntu dash does not fork an orphaned grandchild.
     let err = runner
-        .run(
-            "/bin/sh",
-            &["-c".to_owned(), "sleep 10".to_owned()],
-            Duration::from_millis(150),
-        )
+        .run("sleep", &["10".to_owned()], Duration::from_millis(150))
         .await
         .unwrap_err();
     let elapsed = started.elapsed();
@@ -1057,7 +1054,7 @@ async fn auth_chain_caches_fresh_lease_rotates_proactively_revokes_old_handle_an
             entra_calls_srv.fetch_add(1, Ordering::SeqCst);
             let body = json!({
                 "token_type": "Bearer",
-                "expires_in": 600,
+                "expires_in": 3600,
                 "access_token": token
             })
             .to_string();
@@ -1072,7 +1069,31 @@ async fn auth_chain_caches_fresh_lease_rotates_proactively_revokes_old_handle_an
         }
     });
 
-    let clock = Arc::new(AtomicClock::new(1_700_900_000_000));
+    // Local mock Azure endpoint serving both pre-rotation (v1) and post-rotation (v2) requests.
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = api_listener.local_addr().unwrap();
+    let captured_api = Arc::new(Mutex::new(Vec::<CapturedHttpRequest>::new()));
+    let captured_api_srv = captured_api.clone();
+    let api_srv = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut stream, _) = api_listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await;
+            captured_api_srv.lock().unwrap().push(req);
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                &[],
+                br#"{"ok":true}"#,
+            )
+            .await;
+        }
+    });
+
+    // Anchor on live wall-clock time so v1 remains strictly unexpired on ScopedHttpCredentialBroker's
+    // SystemClock throughout the test, proving denial comes solely from broker revocation.
+    let start_now_ms = SystemClock.now_unix_ms();
+    let clock = Arc::new(AtomicClock::new(start_now_ms));
     let env = Arc::new(
         MapEnvSource::new()
             .with_var(ENV_AZURE_TENANT_ID, "tenant-rot")
@@ -1095,17 +1116,44 @@ async fn auth_chain_caches_fresh_lease_rotates_proactively_revokes_old_handle_an
     let broker = ScopedHttpCredentialBroker::new(epochs.clone())
         .unwrap()
         .with_redactor(shared_redactor);
-    let target = AzureBrokerTarget::from_config(&AzureOpenAiResponsesConfig::from_resource(
-        "contoso-rot",
+    let account = ProviderAccountAffinity::new("acct-rot").unwrap();
+    let endpoint_url = format!("http://{api_addr}/openai/v1/responses");
+    let target = AzureBrokerTarget::from_config(&AzureOpenAiResponsesConfig::from_base_url(
+        format!("http://{api_addr}/openai/v1"),
         "gpt-5.4",
-        ProviderAccountAffinity::new("acct-rot").unwrap(),
+        account.clone(),
         SecretHandleId::new("placeholder").unwrap(),
     ))
     .unwrap();
+    let matching_scope = CredentialScope {
+        provider_instance: PROVIDER_MODULE_ID.to_owned(),
+        account,
+    };
 
-    // 1. Initial resolution mints v1.
+    // 1. Initial resolution mints v1 and authorizes live broker requests pre-rotation.
     let lease_v1 = chain.resolve_and_register(&broker, &target).await.unwrap();
     assert_eq!(entra_calls.load(Ordering::SeqCst), 1);
+
+    let snap_pre = epochs.current();
+    let pre_resp = broker
+        .execute_http(HttpBrokerRequest {
+            method: "POST".to_owned(),
+            url: endpoint_url.clone(),
+            headers: BTreeMap::new(),
+            body: b"{}".to_vec(),
+            secret_handle: Some(lease_v1.secret_handle.clone()),
+            credential_header: Some("authorization".to_owned()),
+            credential_prefix: Some("Bearer ".to_owned()),
+            credential_scope: Some(matching_scope.clone()),
+            redirect_policy: RedirectPolicy::DenyAll,
+            timeout_ms: 5_000,
+            lease_epoch: snap_pre.lease_epoch,
+            policy_epoch: snap_pre.policy_epoch,
+            capability_epoch: snap_pre.capability_epoch,
+        })
+        .await
+        .expect("fresh v1 handle must authorize pre-rotation request");
+    assert_eq!(pre_resp.status, 200);
 
     // 2. Second resolution before refresh skew hits cache without network call.
     clock.advance_ms(100_000);
@@ -1113,38 +1161,78 @@ async fn auth_chain_caches_fresh_lease_rotates_proactively_revokes_old_handle_an
     assert_eq!(lease_cached, lease_v1);
     assert_eq!(entra_calls.load(Ordering::SeqCst), 1);
 
-    // 3. Advancing into proactive refresh window (expires_in=600s, skew=120s -> refresh at +480s)
-    //    rotates to v2 and revokes v1 in ScopedHttpCredentialBroker.
-    clock.advance_ms(400_000);
+    // 3. Advancing into proactive refresh window (expires_in=3600s, skew=120s -> refresh at +3480s)
+    //    rotates to v2 and revokes v1 in ScopedHttpCredentialBroker while v1 is still unexpired on
+    //    live wall-clock time.
+    clock.advance_ms(3_400_000);
     let lease_v2 = chain.resolve_and_register(&broker, &target).await.unwrap();
     entra_srv.await.unwrap();
     assert_eq!(entra_calls.load(Ordering::SeqCst), 2);
     assert_ne!(lease_v2.secret_handle, lease_v1.secret_handle);
     assert!(lease_v2.generation > lease_v1.generation);
 
-    // Revoked v1 handle must be rejected fail-closed by ScopedHttpCredentialBroker.
-    let snap = epochs.current();
+    // Revoked v1 handle must be rejected specifically as unknown/revoked even with the exact same
+    // matching CredentialScope and an unexpired live-clock timestamp.
+    let snap_post = epochs.current();
     let revoked_err = broker
         .execute_http(HttpBrokerRequest {
             method: "POST".to_owned(),
-            url: "https://contoso-rot.openai.azure.com/openai/v1/responses".to_owned(),
+            url: endpoint_url.clone(),
             headers: BTreeMap::new(),
             body: b"{}".to_vec(),
             secret_handle: Some(lease_v1.secret_handle.clone()),
             credential_header: Some("authorization".to_owned()),
             credential_prefix: Some("Bearer ".to_owned()),
-            credential_scope: None,
+            credential_scope: Some(matching_scope.clone()),
             redirect_policy: RedirectPolicy::DenyAll,
             timeout_ms: 5_000,
-            lease_epoch: snap.lease_epoch,
-            policy_epoch: snap.policy_epoch,
-            capability_epoch: snap.capability_epoch,
+            lease_epoch: snap_post.lease_epoch,
+            policy_epoch: snap_post.policy_epoch,
+            capability_epoch: snap_post.capability_epoch,
         })
         .await
         .unwrap_err();
-    assert!(
-        matches!(revoked_err, SdkError::CapabilityDenied(_)),
-        "expected revoked handle denial, got {revoked_err:?}"
+    match revoked_err {
+        SdkError::CapabilityDenied(ref reason) => {
+            assert!(
+                reason.contains("unknown or revoked"),
+                "expected unknown or revoked handle denial, got: {reason}"
+            );
+        }
+        other => panic!("expected revoked handle CapabilityDenied, got {other:?}"),
+    }
+
+    // Rotated v2 handle succeeds post-rotation on the same authorized target and scope.
+    let post_resp = broker
+        .execute_http(HttpBrokerRequest {
+            method: "POST".to_owned(),
+            url: endpoint_url,
+            headers: BTreeMap::new(),
+            body: b"{}".to_vec(),
+            secret_handle: Some(lease_v2.secret_handle.clone()),
+            credential_header: Some("authorization".to_owned()),
+            credential_prefix: Some("Bearer ".to_owned()),
+            credential_scope: Some(matching_scope),
+            redirect_policy: RedirectPolicy::DenyAll,
+            timeout_ms: 5_000,
+            lease_epoch: snap_post.lease_epoch,
+            policy_epoch: snap_post.policy_epoch,
+            capability_epoch: snap_post.capability_epoch,
+        })
+        .await
+        .expect("rotated v2 handle must authorize post-rotation request");
+    assert_eq!(post_resp.status, 200);
+    api_srv.await.unwrap();
+
+    let api_reqs = captured_api.lock().unwrap();
+    assert_eq!(api_reqs.len(), 2);
+    assert_eq!(
+        api_reqs[0].headers.get("authorization").map(String::as_str),
+        Some(format!("Bearer {token_v1}").as_str())
+    );
+    assert_eq!(
+        api_reqs[1].headers.get("authorization").map(String::as_str),
+        Some(format!("Bearer {token_v2}").as_str())
     );
 
     // Both v1 and v2 tokens are scrubbed by the broker's shared streaming redactor.
@@ -1165,4 +1253,316 @@ async fn auth_chain_caches_fresh_lease_rotates_proactively_revokes_old_handle_an
         stderr: Vec::new(),
     };
     assert!(!format!("{cli_out:?}").contains("raw-sensitive-token-999"));
+}
+
+#[tokio::test]
+async fn auth_chain_cache_keys_on_full_normalized_broker_target_scope() {
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = api_listener.local_addr().unwrap();
+    let api_srv = tokio::spawn(async move {
+        // Expect 4 authorized HTTP requests across deployment paths, methods, and redirect policy.
+        for _ in 0..4 {
+            let (mut stream, _) = api_listener.accept().await.unwrap();
+            let _req = read_http_request(&mut stream).await;
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                &[],
+                br#"{"ok":true}"#,
+            )
+            .await;
+        }
+    });
+
+    let env = Arc::new(
+        MapEnvSource::new().with_var(ENV_AZURE_OPENAI_API_KEY, "az-scope-cache-key-secret"),
+    );
+    let chain = AzureAuthChain::with_defaults()
+        .unwrap()
+        .with_env_source(env)
+        .with_clock(Arc::new(FixedClock::new(SystemClock.now_unix_ms())));
+
+    let epochs = LiveEpochFence::initial();
+    let broker = ScopedHttpCredentialBroker::new(epochs.clone()).unwrap();
+    let account = ProviderAccountAffinity::new("acct-scope-cache").unwrap();
+    let scope = CredentialScope {
+        provider_instance: PROVIDER_MODULE_ID.to_owned(),
+        account: account.clone(),
+    };
+
+    // 1. Resolve for deployment A path.
+    let target_deploy_a = AzureBrokerTarget {
+        allowed_origin: format!("http://{api_addr}"),
+        allowed_path_prefixes: vec!["/openai/deployments/deploy-alpha/responses".to_owned()],
+        allowed_methods: vec!["POST".to_owned()],
+        account_affinity: account.clone(),
+        max_redirect_policy: RedirectPolicy::DenyAll,
+    };
+    let lease_a = chain
+        .resolve_and_register(&broker, &target_deploy_a)
+        .await
+        .unwrap();
+    assert_eq!(lease_a.target_origin, format!("http://{api_addr}"));
+
+    let snap = epochs.current();
+    let resp_a = broker
+        .execute_http(HttpBrokerRequest {
+            method: "POST".to_owned(),
+            url: format!("http://{api_addr}/openai/deployments/deploy-alpha/responses"),
+            headers: BTreeMap::new(),
+            body: b"{}".to_vec(),
+            secret_handle: Some(lease_a.secret_handle.clone()),
+            credential_header: Some("api-key".to_owned()),
+            credential_prefix: None,
+            credential_scope: Some(scope.clone()),
+            redirect_policy: RedirectPolicy::DenyAll,
+            timeout_ms: 5_000,
+            lease_epoch: snap.lease_epoch,
+            policy_epoch: snap.policy_epoch,
+            capability_epoch: snap.capability_epoch,
+        })
+        .await
+        .expect("deploy-alpha lease must work on deploy-alpha path");
+    assert_eq!(resp_a.status, 200);
+
+    // 2. Equivalent uncanonicalized origin (trailing slash + uppercase scheme) and lowercase method
+    //    must normalize identically and hit the existing cache entry.
+    let target_deploy_a_uncanonical = AzureBrokerTarget {
+        allowed_origin: format!("HTTP://{api_addr}/"),
+        allowed_path_prefixes: vec!["/openai/deployments/deploy-alpha/responses".to_owned()],
+        allowed_methods: vec!["post".to_owned()],
+        account_affinity: account.clone(),
+        max_redirect_policy: RedirectPolicy::DenyAll,
+    };
+    let lease_a_cached = chain
+        .resolve_and_register(&broker, &target_deploy_a_uncanonical)
+        .await
+        .unwrap();
+    assert_eq!(lease_a_cached, lease_a);
+
+    // 3. Different deployment path on the SAME origin and account must miss cache and register
+    //    a fresh handle authorized for deploy-beta (avoiding CapabilityDenied).
+    let target_deploy_b = AzureBrokerTarget {
+        allowed_origin: format!("http://{api_addr}"),
+        allowed_path_prefixes: vec!["/openai/deployments/deploy-beta/responses".to_owned()],
+        allowed_methods: vec!["POST".to_owned()],
+        account_affinity: account.clone(),
+        max_redirect_policy: RedirectPolicy::DenyAll,
+    };
+    let lease_b = chain
+        .resolve_and_register(&broker, &target_deploy_b)
+        .await
+        .unwrap();
+    assert_ne!(lease_b.secret_handle, lease_a.secret_handle);
+
+    let snap = epochs.current();
+    let resp_b = broker
+        .execute_http(HttpBrokerRequest {
+            method: "POST".to_owned(),
+            url: format!("http://{api_addr}/openai/deployments/deploy-beta/responses"),
+            headers: BTreeMap::new(),
+            body: b"{}".to_vec(),
+            secret_handle: Some(lease_b.secret_handle.clone()),
+            credential_header: Some("api-key".to_owned()),
+            credential_prefix: None,
+            credential_scope: Some(scope.clone()),
+            redirect_policy: RedirectPolicy::DenyAll,
+            timeout_ms: 5_000,
+            lease_epoch: snap.lease_epoch,
+            policy_epoch: snap.policy_epoch,
+            capability_epoch: snap.capability_epoch,
+        })
+        .await
+        .expect("deploy-beta lease must succeed on deploy-beta path");
+    assert_eq!(resp_b.status, 200);
+
+    // 4. Different allowed_methods on the SAME path must miss cache and authorize GET.
+    let target_with_get = target_deploy_b
+        .clone()
+        .with_allowed_methods(vec!["POST".to_owned(), "GET".to_owned()]);
+    let lease_get = chain
+        .resolve_and_register(&broker, &target_with_get)
+        .await
+        .unwrap();
+    assert_ne!(lease_get.secret_handle, lease_b.secret_handle);
+
+    let snap = epochs.current();
+    let resp_get = broker
+        .execute_http(HttpBrokerRequest {
+            method: "GET".to_owned(),
+            url: format!("http://{api_addr}/openai/deployments/deploy-beta/responses"),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+            secret_handle: Some(lease_get.secret_handle.clone()),
+            credential_header: Some("api-key".to_owned()),
+            credential_prefix: None,
+            credential_scope: Some(scope.clone()),
+            redirect_policy: RedirectPolicy::DenyAll,
+            timeout_ms: 5_000,
+            lease_epoch: snap.lease_epoch,
+            policy_epoch: snap.policy_epoch,
+            capability_epoch: snap.capability_epoch,
+        })
+        .await
+        .expect("updated methods lease must authorize GET");
+    assert_eq!(resp_get.status, 200);
+
+    // 5. Different max_redirect_policy on the SAME path & methods must miss cache and allow SameOriginOnly.
+    let target_same_origin =
+        target_with_get.with_max_redirect_policy(RedirectPolicy::SameOriginOnly);
+    let lease_redirect = chain
+        .resolve_and_register(&broker, &target_same_origin)
+        .await
+        .unwrap();
+    assert_ne!(lease_redirect.secret_handle, lease_get.secret_handle);
+
+    let snap = epochs.current();
+    let resp_redir = broker
+        .execute_http(HttpBrokerRequest {
+            method: "POST".to_owned(),
+            url: format!("http://{api_addr}/openai/deployments/deploy-beta/responses"),
+            headers: BTreeMap::new(),
+            body: b"{}".to_vec(),
+            secret_handle: Some(lease_redirect.secret_handle.clone()),
+            credential_header: Some("api-key".to_owned()),
+            credential_prefix: None,
+            credential_scope: Some(scope),
+            redirect_policy: RedirectPolicy::SameOriginOnly,
+            timeout_ms: 5_000,
+            lease_epoch: snap.lease_epoch,
+            policy_epoch: snap.policy_epoch,
+            capability_epoch: snap.capability_epoch,
+        })
+        .await
+        .expect("updated redirect policy lease must authorize SameOriginOnly");
+    assert_eq!(resp_redir.status, 200);
+
+    api_srv.await.unwrap();
+
+    // 6. Uncanonicalized HTTPS origin without default port canonicalizes to `:443` and hits cache.
+    let target_https_bare = AzureBrokerTarget {
+        allowed_origin: "https://CONTOSO.OPENAI.AZURE.COM".to_owned(),
+        allowed_path_prefixes: vec!["/openai/v1/responses".to_owned()],
+        allowed_methods: vec!["POST".to_owned()],
+        account_affinity: account.clone(),
+        max_redirect_policy: RedirectPolicy::DenyAll,
+    };
+    let target_https_explicit = AzureBrokerTarget {
+        allowed_origin: "https://contoso.openai.azure.com:443/".to_owned(),
+        allowed_path_prefixes: vec!["/openai/v1/responses".to_owned()],
+        allowed_methods: vec!["POST".to_owned()],
+        account_affinity: account,
+        max_redirect_policy: RedirectPolicy::DenyAll,
+    };
+    let lease_https_first = chain
+        .resolve_and_register(&broker, &target_https_bare)
+        .await
+        .unwrap();
+    assert_eq!(
+        lease_https_first.target_origin,
+        "https://contoso.openai.azure.com:443"
+    );
+    let lease_https_second = chain
+        .resolve_and_register(&broker, &target_https_explicit)
+        .await
+        .unwrap();
+    assert_eq!(lease_https_second, lease_https_first);
+}
+
+#[tokio::test]
+async fn service_principal_scrubs_raw_and_percent_encoded_client_secret_from_errors() {
+    let client_secret = "Az+Secret/With=Special&Chars 123!";
+    let form_encoded_upper: String =
+        url::form_urlencoded::byte_serialize(client_secret.as_bytes()).collect();
+    let form_encoded_lower = form_encoded_upper
+        .replace("%2B", "%2b")
+        .replace("%2F", "%2f")
+        .replace("%3D", "%3d");
+    let percent_space_encoded = form_encoded_upper.replace('+', "%20");
+
+    let entra_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let entra_addr = entra_listener.local_addr().unwrap();
+
+    let echo_upper = form_encoded_upper.clone();
+    let echo_lower = form_encoded_lower.clone();
+    let echo_space = percent_space_encoded.clone();
+    let echo_raw = client_secret.to_owned();
+
+    let entra_srv = tokio::spawn(async move {
+        // Response 1: 401 echoing form-encoded secret (upper & lower hex) + %20 space + raw form.
+        let (mut stream1, _) = entra_listener.accept().await.unwrap();
+        let _req1 = read_http_request(&mut stream1).await;
+        let body1 = json!({
+            "error": "invalid_client",
+            "error_description": format!(
+                "rejected form client_secret={echo_upper} lower={echo_lower} space={echo_space} raw={echo_raw}"
+            )
+        })
+        .to_string();
+        write_http_response(
+            &mut stream1,
+            "401 Unauthorized",
+            "application/json",
+            &[],
+            body1.as_bytes(),
+        )
+        .await;
+
+        // Response 2: non-JSON 500 echoing raw form body containing percent-encoded secret.
+        let (mut stream2, _) = entra_listener.accept().await.unwrap();
+        let _req2 = read_http_request(&mut stream2).await;
+        let body2 = format!("upstream echoed client_secret={echo_upper}&scope=x");
+        write_http_response(
+            &mut stream2,
+            "500 Internal Server Error",
+            "text/plain",
+            &[],
+            body2.as_bytes(),
+        )
+        .await;
+    });
+
+    let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap();
+    let target = AzureBrokerTarget::from_config(&AzureOpenAiResponsesConfig::from_resource(
+        "contoso-scrub",
+        "gpt-5.4",
+        ProviderAccountAffinity::new("acct-scrub").unwrap(),
+        SecretHandleId::new("placeholder").unwrap(),
+    ))
+    .unwrap();
+    let env = Arc::new(
+        MapEnvSource::new()
+            .with_var(ENV_AZURE_TENANT_ID, "tenant-scrub")
+            .with_var(ENV_AZURE_CLIENT_ID, "client-scrub")
+            .with_var(ENV_AZURE_CLIENT_SECRET, client_secret),
+    );
+    let chain = AzureAuthChain::new(
+        AzureAuthChainConfig::new().with_entra_authority_url(format!("http://{entra_addr}")),
+    )
+    .unwrap()
+    .with_env_source(env);
+
+    for expected_status in ["HTTP 401", "HTTP 500"] {
+        let err = chain
+            .resolve_and_register(&broker, &target)
+            .await
+            .unwrap_err();
+        assert!(err.is_auth_error(), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains(expected_status), "{msg}");
+        for forbidden in [
+            client_secret,
+            form_encoded_upper.as_str(),
+            form_encoded_lower.as_str(),
+            percent_space_encoded.as_str(),
+        ] {
+            assert!(
+                !msg.contains(forbidden),
+                "client secret representation `{forbidden}` leaked into error: {msg}"
+            );
+        }
+    }
+
+    entra_srv.await.unwrap();
 }

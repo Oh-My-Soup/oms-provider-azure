@@ -115,6 +115,8 @@ pub(super) async fn exchange_service_principal_token(
     let base_path = token_url.path().trim_end_matches('/');
     token_url.set_path(&format!("{base_path}/{tenant_id}/oauth2/v2.0/token"));
 
+    let secret_redactor = EntraSecretRedactionSet::from_client_secret(client_secret);
+
     let encoded_form = Zeroizing::new(
         form_urlencoded::Serializer::new(String::new())
             .append_pair("grant_type", "client_credentials")
@@ -149,10 +151,7 @@ pub(super) async fn exchange_service_principal_token(
     };
 
     let response = broker.execute_http(request).await.map_err(|sdk_err| {
-        let scrubbed = scrub_auth_text(
-            &broker.scrub_diagnostic(&sdk_err.to_string()),
-            &[client_secret.expose_secret()],
-        );
+        let scrubbed = secret_redactor.scrub(&broker.scrub_diagnostic(&sdk_err.to_string()));
         match sdk_err {
             SdkError::CapabilityDenied(_) => AzureError::Auth(format!(
                 "Entra ID Service Principal token exchange denied by broker policy: {scrubbed}"
@@ -175,7 +174,7 @@ pub(super) async fn exchange_service_principal_token(
     }
 
     if !(200..300).contains(&response.status) {
-        let detail = extract_entra_error_detail(&body, client_secret.expose_secret());
+        let detail = extract_entra_error_detail(&body, &secret_redactor);
         return Err(AzureError::Auth(format!(
             "Entra ID Service Principal token endpoint returned HTTP {}: {detail}",
             response.status
@@ -185,7 +184,7 @@ pub(super) async fn exchange_service_principal_token(
     let mut doc: Value = serde_json::from_slice(&body).map_err(|err| {
         AzureError::Auth(format!(
             "Entra ID token endpoint returned malformed JSON: {}",
-            scrub_auth_text(&err.to_string(), &[client_secret.expose_secret()])
+            secret_redactor.scrub(&err.to_string())
         ))
     })?;
 
@@ -197,7 +196,7 @@ pub(super) async fn exchange_service_principal_token(
 
     if let Some(token_type) = doc.get("token_type").and_then(Value::as_str) {
         if !token_type.trim().eq_ignore_ascii_case("bearer") {
-            let scrubbed_type = scrub_auth_text(token_type, &[client_secret.expose_secret()]);
+            let scrubbed_type = secret_redactor.scrub(token_type);
             zeroize_json_string_field(&mut doc, "access_token");
             return Err(AzureError::Auth(format!(
                 "Entra ID token endpoint returned unsupported token_type `{scrubbed_type}`"
@@ -228,7 +227,78 @@ pub(super) async fn exchange_service_principal_token(
     })
 }
 
-fn extract_entra_error_detail(body: &[u8], client_secret: &str) -> String {
+struct EntraSecretRedactionSet {
+    literals: Vec<Zeroizing<String>>,
+}
+
+impl EntraSecretRedactionSet {
+    fn from_client_secret(client_secret: &ZeroizingSecret) -> Self {
+        let raw = client_secret.expose_secret();
+        let form_encoded =
+            Zeroizing::new(form_urlencoded::byte_serialize(raw.as_bytes()).collect::<String>());
+        let form_encoded_lower_hex = Zeroizing::new(lowercase_percent_escapes(&form_encoded));
+        let percent_space = Zeroizing::new(form_encoded.replace('+', "%20"));
+        let percent_space_lower_hex = Zeroizing::new(lowercase_percent_escapes(&percent_space));
+        let raw_owned = Zeroizing::new(raw.to_owned());
+
+        let mut literals: Vec<Zeroizing<String>> = Vec::new();
+        for wrapped in [
+            form_encoded,
+            form_encoded_lower_hex,
+            percent_space,
+            percent_space_lower_hex,
+            raw_owned,
+        ] {
+            if !wrapped.is_empty()
+                && !literals
+                    .iter()
+                    .any(|existing| existing.as_str() == wrapped.as_str())
+            {
+                literals.push(wrapped);
+            }
+        }
+        Self { literals }
+    }
+
+    fn scrub(&self, text: &str) -> String {
+        let refs: Vec<&str> = self.literals.iter().map(|lit| lit.as_str()).collect();
+        scrub_auth_text(text, &refs)
+    }
+}
+
+fn lowercase_percent_escapes(encoded: &str) -> String {
+    let bytes = encoded.as_bytes();
+    let mut out = String::with_capacity(encoded.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let Some(&byte) = bytes.get(idx) else {
+            break;
+        };
+        if byte == b'%' {
+            if let (Some(&hi), Some(&lo)) = (
+                bytes.get(idx.saturating_add(1)),
+                bytes.get(idx.saturating_add(2)),
+            ) {
+                if hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit() {
+                    out.push('%');
+                    out.push(char::from(hi.to_ascii_lowercase()));
+                    out.push(char::from(lo.to_ascii_lowercase()));
+                    idx = idx.saturating_add(3);
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = encoded.get(idx..).and_then(|rest| rest.chars().next()) {
+            out.push(ch);
+            idx = idx.saturating_add(ch.len_utf8());
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn extract_entra_error_detail(body: &[u8], secret_redactor: &EntraSecretRedactionSet) -> String {
     if let Ok(doc) = serde_json::from_slice::<Value>(body) {
         let code = doc.get("error").and_then(Value::as_str);
         let desc = doc.get("error_description").and_then(Value::as_str);
@@ -237,12 +307,12 @@ fn extract_entra_error_detail(body: &[u8], client_secret: &str) -> String {
                 Some(err_code) => format!("{err_code}: {description}"),
                 None => description.to_owned(),
             };
-            return scrub_auth_text(&formatted, &[client_secret]);
+            return secret_redactor.scrub(&formatted);
         }
         if let Some(err_code) = code {
-            return scrub_auth_text(err_code, &[client_secret]);
+            return secret_redactor.scrub(err_code);
         }
     }
     let raw_lossy = String::from_utf8_lossy(body);
-    scrub_auth_text(&raw_lossy, &[client_secret])
+    secret_redactor.scrub(&raw_lossy)
 }

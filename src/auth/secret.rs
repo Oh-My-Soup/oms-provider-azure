@@ -12,7 +12,7 @@ use crate::error::{AzureError, scrub_error_message_with_literals};
 pub const MAX_AZURE_SECRET_BYTES: usize = 16 * 1024;
 
 /// Maximum accepted token TTL derived from `expires_in` (24 hours, `CS-37`).
-pub(super) const HARD_MAX_TOKEN_TTL_SECS: u64 = 24 * 60 * 60;
+const HARD_MAX_TOKEN_TTL_SECS: u64 = 24 * 60 * 60;
 
 /// Maximum response body size read from Entra ID or `IMDS` token endpoints (256 KiB, `CS-37`).
 pub(super) const MAX_AUTH_RESPONSE_BYTES: usize = 256 * 1024;
@@ -188,7 +188,7 @@ fn parse_u64_field(value: &Value) -> Option<u64> {
 /// Parse an ISO-8601 timestamp carrying an explicit UTC (`Z`) or numeric offset (`+HH:MM`/`-HH:MM`)
 /// into Unix epoch milliseconds. Timestamps without an explicit timezone offset return `None`
 /// rather than guessing host local time.
-pub(super) fn parse_iso8601_utc_or_offset_ms(raw: &str) -> Option<u64> {
+fn parse_iso8601_utc_or_offset_ms(raw: &str) -> Option<u64> {
     let trimmed = raw.trim();
     if trimmed.len() < 20 {
         return None;

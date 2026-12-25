@@ -9,6 +9,7 @@ use oms_provider_support::{
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 /// Error values of Azure responses.
 pub(crate) const ERROR_FORMAT: JsonErrorFormat = JsonErrorFormat::new(ErrorCodeField::Code)
@@ -270,10 +271,10 @@ pub(crate) fn scrub_error_label(raw: &str) -> String {
 
 /// Scrub and bound an upstream error message, additionally redacting any explicit secret literals.
 pub(crate) fn scrub_error_message_with_literals(raw: &str, literals: &[&str]) -> String {
-    let mut sanitized = raw.to_owned();
+    let mut sanitized = Zeroizing::new(raw.to_owned());
     for literal in literals {
         if !literal.is_empty() && sanitized.contains(literal) {
-            sanitized = sanitized.replace(literal, REDACTED_CREDENTIAL);
+            sanitized = Zeroizing::new(sanitized.replace(literal, REDACTED_CREDENTIAL));
         }
     }
     scrub_error_message(&sanitized)

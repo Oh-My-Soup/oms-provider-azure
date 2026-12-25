@@ -8,10 +8,11 @@ use std::collections::BTreeSet;
 
 use oms_contracts::{
     ConnectionEpoch, ContentDigest, ExecutionOwner, LogicalCallId, ProviderCallId, ProviderItemId,
-    ReplayCompatibilityKey, TurnId,
+    ReplayCompatibilityKey, TokenUsage, TurnId,
 };
 pub use oms_provider_support::is_sse_response;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 mod finish;
 mod output_items;
@@ -19,7 +20,6 @@ mod stream;
 mod stream_guards;
 
 pub use finish::build_replay_attachments;
-pub(crate) use output_items::parse_token_usage;
 pub use stream::{
     AzureSseParser, parse_responses_body, parse_responses_body_with_guards, parse_responses_chunks,
     parse_responses_chunks_with_guards, parse_responses_stream, parse_responses_stream_with_guards,
@@ -28,6 +28,10 @@ pub(crate) use stream::{
     GatedTurnError, GatedTurnOutput, parse_response_gated, race_receiver_closed,
 };
 pub use stream_guards::{AzureStreamGuards, StreamHealHook, ThinkingLoopHook};
+
+pub(crate) fn parse_token_usage(val: &Value) -> Option<TokenUsage> {
+    output_items::parse_token_usage(val)
+}
 
 /// Contextual metadata needed to mint durable [`oms_contracts::ReplayAttachment`]s and ephemeral
 /// [`oms_contracts::Continuation`]s during response parsing.

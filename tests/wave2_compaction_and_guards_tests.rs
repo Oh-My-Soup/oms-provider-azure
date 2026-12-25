@@ -1302,3 +1302,337 @@ async fn disabled_stream_guards_preserve_exact_legacy_passthrough_behavior() {
         arguments_json: json!({}),
     };
 }
+
+#[tokio::test]
+async fn empty_text_delta_with_healer_does_not_drop_done_or_completed_message() {
+    let cfg = sample_config();
+    let ctx = ParseContext {
+        connection_epoch: oms_contracts::ConnectionEpoch::initial(),
+        turn_id: TurnId::new(10),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"empty-delta-heal"),
+        compatibility_key: cfg.compatibility_key(),
+        delivered_injection_ids: BTreeSet::default(),
+        now_unix_ms: 1_700_950_000_000,
+        continuation_ttl_ms: None,
+    };
+
+    // 1. Empty `response.output_text.delta` followed by `response.output_text.done` + `response.completed`.
+    let sse_text_done = [
+        sse_frame(&json!({
+            "type": "response.created",
+            "response": { "id": "resp_empty_delta_done", "status": "in_progress" }
+        })),
+        sse_frame(&json!({
+            "type": "response.output_text.delta",
+            "output_index": 0,
+            "item_id": "msg_empty_1",
+            "delta": ""
+        })),
+        sse_frame(&json!({
+            "type": "response.output_text.done",
+            "output_index": 0,
+            "item_id": "msg_empty_1",
+            "text": "<think>planned step</think>Recovered from output_text.done"
+        })),
+        sse_frame(&json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_empty_delta_done",
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "id": "msg_empty_1",
+                    "role": "assistant",
+                    "content": [{
+                        "type": "output_text",
+                        "text": "<think>planned step</think>Recovered from output_text.done"
+                    }]
+                }]
+            }
+        })),
+    ]
+    .concat();
+    let (tx1, _rx1) = mpsc::channel(16);
+    let res1 = parse_responses_chunks_with_guards(
+        [sse_text_done.as_bytes()],
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        &tx1,
+        &AzureStreamGuards::standard(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res1.assistant_content,
+        vec![
+            ContentBlock::Reasoning {
+                text: "planned step".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "Recovered from output_text.done".to_owned(),
+            },
+        ]
+    );
+
+    // 2. Empty `response.output_text.delta` followed directly by `response.output_item.done`.
+    let sse_item_done = [
+        sse_frame(&json!({
+            "type": "response.created",
+            "response": { "id": "resp_empty_delta_item_done", "status": "in_progress" }
+        })),
+        sse_frame(&json!({
+            "type": "response.output_text.delta",
+            "output_index": 0,
+            "item_id": "msg_empty_2",
+            "delta": ""
+        })),
+        sse_frame(&json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "type": "message",
+                "id": "msg_empty_2",
+                "role": "assistant",
+                "content": [{
+                    "type": "output_text",
+                    "text": "<think>item thought</think>Recovered from output_item.done"
+                }]
+            }
+        })),
+        sse_frame(&json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_empty_delta_item_done",
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "id": "msg_empty_2",
+                    "role": "assistant",
+                    "content": [{
+                        "type": "output_text",
+                        "text": "<think>item thought</think>Recovered from output_item.done"
+                    }]
+                }]
+            }
+        })),
+    ]
+    .concat();
+    let (tx2, _rx2) = mpsc::channel(16);
+    let res2 = parse_responses_chunks_with_guards(
+        [sse_item_done.as_bytes()],
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        &tx2,
+        &AzureStreamGuards::standard(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res2.assistant_content,
+        vec![
+            ContentBlock::Reasoning {
+                text: "item thought".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "Recovered from output_item.done".to_owned(),
+            },
+        ]
+    );
+
+    // 3. Empty `response.output_text.delta` (item_id only) followed directly by `response.completed`.
+    let sse_completed_only = [
+        sse_frame(&json!({
+            "type": "response.created",
+            "response": { "id": "resp_empty_delta_completed", "status": "in_progress" }
+        })),
+        sse_frame(&json!({
+            "type": "response.output_text.delta",
+            "item_id": "msg_empty_3",
+            "delta": ""
+        })),
+        sse_frame(&json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_empty_delta_completed",
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "id": "msg_empty_3",
+                    "role": "assistant",
+                    "content": [{
+                        "type": "output_text",
+                        "text": "<think>final thought</think>Recovered from response.completed"
+                    }]
+                }]
+            }
+        })),
+    ]
+    .concat();
+    let (tx3, _rx3) = mpsc::channel(16);
+    let res3 = parse_responses_chunks_with_guards(
+        [sse_completed_only.as_bytes()],
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        &tx3,
+        &AzureStreamGuards::standard(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res3.assistant_content,
+        vec![
+            ContentBlock::Reasoning {
+                text: "final thought".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "Recovered from response.completed".to_owned(),
+            },
+        ]
+    );
+
+    // 4. Non-empty thinking-only delta STILL marks the item healed so raw `<think>` in
+    //    `response.completed` is never re-ingested as visible text.
+    let sse_thinking_only = [
+        sse_frame(&json!({
+            "type": "response.created",
+            "response": { "id": "resp_think_only", "status": "in_progress" }
+        })),
+        sse_frame(&json!({
+            "type": "response.output_text.delta",
+            "output_index": 0,
+            "item_id": "msg_think_only",
+            "delta": "<think>hidden only</think>"
+        })),
+        sse_frame(&json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_think_only",
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "id": "msg_think_only",
+                    "role": "assistant",
+                    "content": [{
+                        "type": "output_text",
+                        "text": "<think>hidden only</think>"
+                    }]
+                }]
+            }
+        })),
+    ]
+    .concat();
+    let (tx4, _rx4) = mpsc::channel(16);
+    let res4 = parse_responses_chunks_with_guards(
+        [sse_thinking_only.as_bytes()],
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        &tx4,
+        &AzureStreamGuards::standard(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res4.assistant_content,
+        vec![ContentBlock::Reasoning {
+            text: "hidden only".to_owned(),
+            signature: None,
+        }]
+    );
+}
+
+#[test]
+fn compaction_parser_excludes_malformed_compaction_items_from_replacement_history_and_replay_payload()
+ {
+    let cfg = sample_config();
+    let plan = sample_plan(vec![message(
+        1,
+        MessageRole::User,
+        vec![ContentBlock::Text {
+            text: "Keep history clean".to_owned(),
+        }],
+    )]);
+    let encoded = encode_azure_compaction_request(
+        &cfg,
+        &plan,
+        &EncodeOptions::new(1_700_950_000_000),
+        &AzureCompactionOptions::new(),
+    )
+    .unwrap();
+    let replay_store = InMemoryReplayPayloadStore::new();
+
+    let body = json!({
+        "id": "cmp_mixed_validity",
+        "output": [
+            {
+                "type": "message",
+                "id": "msg_u1",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "Kept user turn" }]
+            },
+            {
+                "type": "compaction",
+                "id": "cmp_valid",
+                "encrypted_content": "enc_valid_checkpoint_blob"
+            },
+            {
+                "type": "compaction",
+                "id": "cmp_empty",
+                "encrypted_content": ""
+            },
+            {
+                "type": "compaction",
+                "id": "cmp_whitespace",
+                "encrypted_content": "   "
+            },
+            {
+                "type": "compaction",
+                "id": "cmp_missing_field"
+            },
+            {
+                "type": "compaction",
+                "id": "cmp_wrong_type",
+                "encrypted_content": 42
+            }
+        ]
+    });
+
+    let result = parse_azure_compaction_response(
+        serde_json::to_vec(&body).unwrap().as_slice(),
+        TurnId::new(9),
+        &encoded,
+        Some(&replay_store),
+    )
+    .expect("valid compaction item should succeed while excluding malformed peers");
+
+    assert_eq!(
+        result.compaction_item,
+        AzureCompactionItem::EncryptedCompaction {
+            id: Some("cmp_valid".to_owned()),
+            encrypted_content: "enc_valid_checkpoint_blob".to_owned(),
+        }
+    );
+    assert_eq!(result.replacement_history.len(), 2);
+    assert_eq!(result.replacement_history[0]["id"], "msg_u1");
+    assert_eq!(result.replacement_history[1]["id"], "cmp_valid");
+
+    let attachment = result
+        .replay_attachment
+        .as_ref()
+        .expect("replay attachment must be stored");
+    let stored_bytes = load_verified_payload(&replay_store, &attachment.payload_ref)
+        .unwrap()
+        .expect("stored compaction payload bytes");
+    let stored_payload: AzureCompactionReplayPayload =
+        serde_json::from_slice(&stored_bytes).unwrap();
+    assert_eq!(stored_payload.replacement_history.len(), 2);
+    assert!(stored_payload.replacement_history.iter().all(|item| {
+        item.get("id").and_then(Value::as_str) != Some("cmp_empty")
+            && item.get("id").and_then(Value::as_str) != Some("cmp_whitespace")
+            && item.get("id").and_then(Value::as_str) != Some("cmp_missing_field")
+            && item.get("id").and_then(Value::as_str) != Some("cmp_wrong_type")
+    }));
+}

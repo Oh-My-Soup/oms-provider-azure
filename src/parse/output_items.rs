@@ -944,7 +944,7 @@ fn match_streamed_item(
     (is_same_kind && is_unmatched(idx)).then_some(idx)
 }
 
-pub(crate) fn parse_token_usage(val: &Value) -> Option<TokenUsage> {
+pub(super) fn parse_token_usage(val: &Value) -> Option<TokenUsage> {
     if !val.is_object() {
         return None;
     }

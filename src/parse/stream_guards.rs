@@ -182,7 +182,7 @@ impl ActiveStreamGuards {
 
     /// Inspect reasoning text with [`ThinkingLoopDetector`], firing `on_thinking_loop` and
     /// returning [`AzureError::ThinkingLoopDetected`] immediately if a loop is recognized.
-    pub(super) fn inspect_reasoning(&mut self, delta: &str) -> Result<(), AzureError> {
+    fn inspect_reasoning(&mut self, delta: &str) -> Result<(), AzureError> {
         if delta.is_empty() {
             return Ok(());
         }
@@ -208,6 +208,9 @@ impl ActiveStreamGuards {
         output_index: usize,
         delta: &str,
     ) -> Result<(Option<(usize, StreamHealChunk)>, StreamHealChunk), AzureError> {
+        if delta.is_empty() {
+            return Ok((None, StreamHealChunk::default()));
+        }
         if self.healer.is_none() {
             return Ok((
                 None,

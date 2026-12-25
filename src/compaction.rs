@@ -21,8 +21,7 @@ use crate::{
     },
     encode::{
         EncodeOptions, effective_cache_retention, effective_model, effective_service_tier,
-        encode_azure_responses_request_with_options, input_items::serialize_body,
-        wire_cache_retention,
+        encode_azure_responses_request_with_options, serialize_body, wire_cache_retention,
     },
     error::{AzureError, ERROR_FORMAT},
     parse::parse_token_usage,
@@ -457,22 +456,30 @@ pub fn parse_azure_compaction_response(
             )
         })?;
 
-    let replacement_history: Vec<Value> = raw_output
-        .iter()
-        .filter(|item| should_keep_compact_output_item(item))
-        .cloned()
-        .collect();
+    let mut replacement_history: Vec<Value> = Vec::new();
+    let mut latest_compaction: Option<AzureCompactionItem> = None;
 
-    let compaction_item = replacement_history
-        .iter()
-        .rev()
-        .find_map(extract_compaction_item)
-        .ok_or_else(|| {
-            AzureError::MalformedResponse(
-                "Azure compaction response missing valid `compaction` or `compaction_summary` item"
-                    .to_owned(),
-            )
-        })?;
+    for item in raw_output {
+        if !should_keep_compact_output_item(item) {
+            continue;
+        }
+        if let Some(compaction_item) = extract_compaction_item(item) {
+            latest_compaction = Some(compaction_item);
+        } else if is_compaction_type(item) {
+            // Malformed compaction items (for example `type: "compaction"` with missing,
+            // non-string, or empty `encrypted_content`) must never be retained in
+            // `replacement_history` or persisted into `AzureCompactionReplayPayload`.
+            continue;
+        }
+        replacement_history.push(item.clone());
+    }
+
+    let compaction_item = latest_compaction.ok_or_else(|| {
+        AzureError::MalformedResponse(
+            "Azure compaction response missing valid `compaction` or `compaction_summary` item"
+                .to_owned(),
+        )
+    })?;
 
     let usage = payload.get("usage").and_then(parse_token_usage);
 
@@ -515,7 +522,15 @@ pub fn parse_azure_compaction_response(
     })
 }
 
-/// Filter `/responses/compact` output items matching upstream `shouldKeepOpenAiCompactOutputItem`.
+fn is_compaction_type(item: &Value) -> bool {
+    matches!(
+        item.get("type").and_then(Value::as_str),
+        Some("compaction" | "compaction_summary")
+    )
+}
+
+/// Filter `/responses/compact` output items matching upstream `shouldKeepOpenAiCompactOutputItem`,
+/// excluding malformed `compaction` items without a non-empty string `encrypted_content`.
 fn should_keep_compact_output_item(item: &Value) -> bool {
     let Some(obj) = item.as_object() else {
         return false;
@@ -524,7 +539,11 @@ fn should_keep_compact_output_item(item: &Value) -> bool {
         return false;
     };
     match item_type {
-        "compaction" | "compaction_summary" => true,
+        "compaction" => obj
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty()),
+        "compaction_summary" => true,
         "message" => matches!(
             obj.get("role").and_then(Value::as_str),
             Some("assistant" | "user")
@@ -546,7 +565,7 @@ fn extract_compaction_item(item: &Value) -> Option<AzureCompactionItem> {
             let encrypted_content = item
                 .get("encrypted_content")
                 .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())?
+                .filter(|value| !value.trim().is_empty())?
                 .to_owned();
             Some(AzureCompactionItem::EncryptedCompaction {
                 id,

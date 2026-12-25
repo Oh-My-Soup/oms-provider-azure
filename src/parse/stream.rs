@@ -518,7 +518,8 @@ async fn process_sse_frame(
             let output_index = parse_output_index(&payload)?;
             let item_id = payload.get("item_id").and_then(Value::as_str);
             if guards.has_healer() {
-                if !delta.is_empty() || output_index.is_some() || item_id.is_some() {
+                let has_item_id = item_id.is_some_and(|id| !id.trim().is_empty());
+                if !delta.is_empty() || output_index.is_some() || has_item_id {
                     let idx = acc.resolve_streamed_item_index(
                         StreamedTextKind::Text,
                         output_index,
@@ -529,11 +530,15 @@ async fn process_sse_frame(
                         Some(_) => false,
                     };
                     if is_text_slot {
-                        let (switched_tail, chunk) = guards.on_text_delta(idx, delta)?;
-                        if let Some((prev_idx, tail)) = switched_tail {
-                            apply_healed_chunk(prev_idx, None, tail, acc, sink).await?;
+                        if delta.is_empty() {
+                            let _ = acc.push_healed_text_delta(idx, item_id, "");
+                        } else {
+                            let (switched_tail, chunk) = guards.on_text_delta(idx, delta)?;
+                            if let Some((prev_idx, tail)) = switched_tail {
+                                apply_healed_chunk(prev_idx, None, tail, acc, sink).await?;
+                            }
+                            apply_healed_chunk(idx, item_id, chunk, acc, sink).await?;
                         }
-                        apply_healed_chunk(idx, item_id, chunk, acc, sink).await?;
                     }
                 }
             } else if acc.push_text_delta(output_index, item_id, delta)? && !delta.is_empty() {
@@ -559,7 +564,12 @@ async fn process_sse_frame(
                         apply_healed_chunk(idx, item_id, tail, acc, sink).await?;
                     }
                 } else if let Some(full_text) = payload.get("text").and_then(Value::as_str) {
-                    if !full_text.is_empty() {
+                    let needs_text = match acc.items.get(&idx) {
+                        None => true,
+                        Some(OutputItemState::Text { text }) => text.is_empty(),
+                        Some(_) => false,
+                    };
+                    if !full_text.is_empty() && needs_text {
                         let healed = guards.heal_complete_text(idx, full_text)?;
                         acc.push_healed_reasoning(idx, &healed.thinking_delta);
                         let _ = acc.push_healed_text_delta(idx, item_id, &healed.text_delta);
