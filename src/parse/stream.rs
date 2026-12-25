@@ -7,15 +7,16 @@ use tokio::sync::mpsc;
 
 use super::{
     ParseContext,
-    finish::finalize_turn,
+    finish::{finalize_turn, malformed_correlation},
     output_items::{
-        OutputItemState, StreamAccumulator, ingest_output_item, ingest_response_object,
-        reasoning_item,
+        OutputItemKind, OutputItemTarget, OutputSlotKey, StreamAccumulator, StreamedTextKind,
+        ingest_output_item, ingest_response_object, item_kind, parse_call_item_id,
+        parse_item_id_for_kind, parse_non_call_item_id,
     },
 };
 use crate::{
     config::LogicalCallIdAllocator,
-    error::{AzureError, ERROR_FORMAT},
+    error::{AzureError, ERROR_FORMAT, MalformedCorrelationKind},
     replay::{ReplayPayloadStore, frame_item},
 };
 
@@ -203,6 +204,44 @@ fn parse_output_index(payload: &Value) -> Result<Option<usize>, AzureError> {
         .transpose()
 }
 
+/// Store the item of an `output_item` event in the slot that the event names.
+///
+/// Returns the item's kind and slot, or `None` when the event has no item of a supported type.
+fn ingest_item_event<'a>(
+    acc: &mut StreamAccumulator,
+    payload: &'a Value,
+    id_alloc: &LogicalCallIdAllocator,
+    is_final: bool,
+) -> Result<Option<(OutputItemKind<'a>, OutputSlotKey)>, AzureError> {
+    let Some(item) = payload.get("item") else {
+        return Ok(None);
+    };
+    let Some(kind) = item_kind(item) else {
+        return Ok(None);
+    };
+
+    let output_index = parse_output_index(payload)?;
+    let item_id = parse_item_id_for_kind(item.get("id").and_then(Value::as_str), kind)?;
+    let call_id = (kind == OutputItemKind::FunctionCall)
+        .then(|| item.get("call_id").and_then(Value::as_str))
+        .flatten();
+    let slot_key = acc.resolve_item_key(kind, output_index, item_id.as_ref(), call_id)?;
+
+    ingest_output_item(
+        acc,
+        OutputItemTarget {
+            slot_key,
+            event_output_index: output_index,
+            kind,
+            item_id: item_id.as_ref(),
+            is_final,
+        },
+        item,
+        id_alloc,
+    )?;
+    Ok(Some((kind, slot_key)))
+}
+
 /// Apply one frame. Returns `true` when the response is complete.
 async fn process_sse_frame(
     sse_event_name: Option<&str>,
@@ -246,24 +285,14 @@ async fn process_sse_frame(
         "response.output_text.delta" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
-            let output_index = parse_output_index(&payload)?.unwrap_or(0);
-            if let Some(item_id) = payload.get("item_id").and_then(Value::as_str) {
-                acc.item_id_to_index
-                    .entry(item_id.to_owned())
-                    .or_insert(output_index);
-            }
-            match acc.items.entry(output_index) {
-                std::collections::btree_map::Entry::Occupied(mut occ) => {
-                    if let OutputItemState::Text { text } = occ.get_mut() {
-                        text.push_str(delta);
-                    }
-                }
-                std::collections::btree_map::Entry::Vacant(vac) => {
-                    vac.insert(OutputItemState::Text {
-                        text: delta.to_owned(),
-                    });
-                }
-            }
+            let output_index = parse_output_index(&payload)?;
+            let item_id = parse_non_call_item_id(payload.get("item_id").and_then(Value::as_str));
+            acc.push_streamed_delta(
+                StreamedTextKind::Text,
+                output_index,
+                item_id.as_ref(),
+                delta,
+            )?;
             if !delta.is_empty() {
                 send_event(
                     event_tx,
@@ -278,21 +307,15 @@ async fn process_sse_frame(
         "response.output_text.done" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
             if let Some(full_text) = payload.get("text").and_then(Value::as_str) {
-                let output_index = parse_output_index(&payload)?.unwrap_or(0);
-                match acc.items.entry(output_index) {
-                    std::collections::btree_map::Entry::Occupied(mut occ) => {
-                        if let OutputItemState::Text { text } = occ.get_mut() {
-                            if text.is_empty() && !full_text.is_empty() {
-                                full_text.clone_into(text);
-                            }
-                        }
-                    }
-                    std::collections::btree_map::Entry::Vacant(vac) => {
-                        vac.insert(OutputItemState::Text {
-                            text: full_text.to_owned(),
-                        });
-                    }
-                }
+                let output_index = parse_output_index(&payload)?;
+                let item_id =
+                    parse_non_call_item_id(payload.get("item_id").and_then(Value::as_str));
+                acc.finish_streamed_text(
+                    StreamedTextKind::Text,
+                    output_index,
+                    item_id.as_ref(),
+                    full_text,
+                )?;
             }
         }
 
@@ -300,22 +323,15 @@ async fn process_sse_frame(
             ensure_acknowledged(acc, ctx, event_tx).await?;
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             if !delta.is_empty() {
-                let output_index =
-                    parse_output_index(&payload)?.map_or_else(|| acc.next_free_index(), Ok)?;
-                match acc.items.entry(output_index) {
-                    std::collections::btree_map::Entry::Occupied(mut occ) => {
-                        if let OutputItemState::Reasoning { text, .. } = occ.get_mut() {
-                            text.push_str(delta);
-                        }
-                    }
-                    std::collections::btree_map::Entry::Vacant(vac) => {
-                        vac.insert(OutputItemState::Reasoning {
-                            text: delta.to_owned(),
-                            signature: None,
-                            signed_item: None,
-                        });
-                    }
-                }
+                let output_index = parse_output_index(&payload)?;
+                let item_id =
+                    parse_non_call_item_id(payload.get("item_id").and_then(Value::as_str));
+                acc.push_streamed_delta(
+                    StreamedTextKind::Reasoning,
+                    output_index,
+                    item_id.as_ref(),
+                    delta,
+                )?;
                 send_event(
                     event_tx,
                     ProviderEvent::ReasoningDelta {
@@ -326,27 +342,18 @@ async fn process_sse_frame(
             }
         }
 
-        "response.reasoning_summary_text.done" => {
+        "response.reasoning_summary_text.done" | "response.reasoning_text.done" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
             if let Some(full_text) = payload.get("text").and_then(Value::as_str) {
-                let output_index =
-                    parse_output_index(&payload)?.map_or_else(|| acc.next_free_index(), Ok)?;
-                match acc.items.entry(output_index) {
-                    std::collections::btree_map::Entry::Occupied(mut occ) => {
-                        if let OutputItemState::Reasoning { text, .. } = occ.get_mut() {
-                            if text.is_empty() && !full_text.is_empty() {
-                                full_text.clone_into(text);
-                            }
-                        }
-                    }
-                    std::collections::btree_map::Entry::Vacant(vac) => {
-                        vac.insert(OutputItemState::Reasoning {
-                            text: full_text.to_owned(),
-                            signature: None,
-                            signed_item: None,
-                        });
-                    }
-                }
+                let output_index = parse_output_index(&payload)?;
+                let item_id =
+                    parse_non_call_item_id(payload.get("item_id").and_then(Value::as_str));
+                acc.finish_streamed_text(
+                    StreamedTextKind::Reasoning,
+                    output_index,
+                    item_id.as_ref(),
+                    full_text,
+                )?;
             }
         }
 
@@ -378,20 +385,33 @@ async fn process_sse_frame(
 
         "response.output_item.added" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
-            let item_id = payload.pointer("/item/id").and_then(Value::as_str);
-            let output_index = acc.resolve_index(parse_output_index(&payload)?, item_id)?;
-            if let Some(item) = payload.get("item") {
-                ingest_output_item(acc, output_index, item, id_alloc, false)?;
-            }
+            ingest_item_event(acc, &payload, id_alloc, false)?;
         }
 
         "response.function_call_arguments.delta" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             let output_index = parse_output_index(&payload)?;
-            let item_id = payload.get("item_id").and_then(Value::as_str);
+            let item_id = parse_call_item_id(payload.get("item_id").and_then(Value::as_str))?;
 
-            let call = acc.pending_call(output_index, item_id, id_alloc)?;
+            let (key, call) = acc.pending_call(output_index, item_id.as_ref(), id_alloc)?;
+            if call.final_arguments.is_some()
+                && output_index.is_some_and(|idx| idx != key.output_index)
+                && !delta.is_empty()
+            {
+                return Err(malformed_correlation(
+                    MalformedCorrelationKind::DuplicateCallId,
+                    vec![call.logical_call_id],
+                    call.raw_call_id.as_deref(),
+                    &format!(
+                        "repeated function call `{}` ({}) streamed arguments at output_index {} after final arguments were already recorded at output_index {}; batch rejected before execution",
+                        call.tool_name,
+                        call.logical_call_id,
+                        output_index.unwrap_or(key.output_index),
+                        key.output_index
+                    ),
+                ));
+            }
             call.arguments_buf.push_str(delta);
             let logical_call_id = call.logical_call_id;
             if !delta.is_empty() {
@@ -409,14 +429,15 @@ async fn process_sse_frame(
         "response.function_call_arguments.done" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
             let output_index = parse_output_index(&payload)?;
-            let item_id = payload.get("item_id").and_then(Value::as_str);
+            let item_id = parse_call_item_id(payload.get("item_id").and_then(Value::as_str))?;
             let done_args = payload
                 .get("arguments")
                 .and_then(Value::as_str)
                 .filter(|args| !args.is_empty());
             let done_name = payload.get("name").and_then(Value::as_str);
 
-            let call = acc.pending_call(output_index, item_id, id_alloc)?;
+            let (key, call) = acc.pending_call(output_index, item_id.as_ref(), id_alloc)?;
+            call.check_repeated_call_conflict(key, output_index, done_args, done_name)?;
             if let Some(args) = done_args {
                 call.final_arguments = Some(args.to_owned());
             }
@@ -429,12 +450,10 @@ async fn process_sse_frame(
 
         "response.output_item.done" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
-            let item_id = payload.pointer("/item/id").and_then(Value::as_str);
-            let output_index = acc.resolve_index(parse_output_index(&payload)?, item_id)?;
-            if let Some(item) = payload.get("item") {
-                ingest_output_item(acc, output_index, item, id_alloc, true)?;
-                if let Some(item_json) = reasoning_item(item).and_then(|_| frame_item(trimmed)) {
-                    acc.keep_signed_item(output_index, item_json);
+            let ingested = ingest_item_event(acc, &payload, id_alloc, true)?;
+            if let Some((OutputItemKind::Reasoning, slot_key)) = ingested {
+                if let Some(item_json) = frame_item(trimmed) {
+                    acc.keep_signed_item(slot_key, item_json);
                 }
             }
         }

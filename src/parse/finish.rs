@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use oms_contracts::{
     ContentBlock, Continuation, ExecutionOwner, LogicalCallId, ModuleId,
     PROVIDER_ATTACHMENT_VERSION, ProviderCallId, ProviderEvent, ProviderFinishReason,
-    ProviderItemId, ProviderTurnResult, ReplayAttachment, ReplayMode, ToolCallSpec,
+    ProviderTurnResult, ReplayAttachment, ReplayMode, ToolCallSpec,
 };
 use oms_provider_support::{
     NativeCall, NativeCallIdFault, check_native_call_ids, store_verified_payload,
@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 
 use super::{
     AzureCallCorrelation, AzureReplayPayload, ParseContext,
-    output_items::{OutputItemState, StreamAccumulator},
+    output_items::{OutputItemState, OutputSlotKey, StreamAccumulator},
     stream::send_event,
 };
 use crate::{
@@ -130,7 +130,7 @@ pub(super) async fn finalize_turn(
 
     for (_output_index, item_state) in acc.items {
         match item_state {
-            OutputItemState::Text { text } => {
+            OutputItemState::Text { text, .. } => {
                 if !text.is_empty() {
                     assistant_content.push(ContentBlock::Text { text });
                 }
@@ -139,6 +139,7 @@ pub(super) async fn finalize_turn(
                 text,
                 signature,
                 signed_item,
+                ..
             } => {
                 signed_items.extend(signed_item);
                 if !text.is_empty() || signature.is_some() {
@@ -171,16 +172,6 @@ pub(super) async fn finalize_turn(
                     )
                 })?;
 
-                let provider_item_id = match fc
-                    .raw_item_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                {
-                    Some(raw) => Some(ProviderItemId::new(raw)?),
-                    None => None,
-                };
-
                 let raw_args = fc.arguments();
                 let arguments_json: Value = if raw_args.is_empty() {
                     json!({})
@@ -204,7 +195,7 @@ pub(super) async fn finalize_turn(
                 let spec = ToolCallSpec {
                     logical_call_id: fc.logical_call_id,
                     provider_call_id: Some(provider_call_id),
-                    provider_item_id,
+                    provider_item_id: fc.provider_item_id,
                     execution_owner: ExecutionOwner::Host,
                     tool_name: fc.tool_name,
                     arguments_json,
@@ -219,18 +210,10 @@ pub(super) async fn finalize_turn(
                 tool_name,
                 arguments_json,
             } => {
-                let item_id = match provider_item_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                {
-                    Some(raw) => Some(ProviderItemId::new(raw)?),
-                    None => None,
-                };
                 let spec = ToolCallSpec {
                     logical_call_id,
                     provider_call_id: None,
-                    provider_item_id: item_id,
+                    provider_item_id,
                     execution_owner: ExecutionOwner::Provider,
                     tool_name,
                     arguments_json,
@@ -315,7 +298,9 @@ fn reject_cut_off_call(tool_name: &str, arguments: &str) -> Result<(), AzureErro
     )))
 }
 
-fn validate_host_call_batch(items: &BTreeMap<usize, OutputItemState>) -> Result<(), AzureError> {
+fn validate_host_call_batch(
+    items: &BTreeMap<OutputSlotKey, OutputItemState>,
+) -> Result<(), AzureError> {
     let native_calls = items.values().filter_map(|item| match item {
         OutputItemState::FunctionCall(fc) => Some(NativeCall {
             logical_call_id: fc.logical_call_id,
