@@ -7,16 +7,16 @@ use tokio::sync::mpsc;
 
 use super::{
     ParseContext,
-    finish::finalize_turn,
+    finish::{finalize_turn, malformed_correlation},
     output_items::{
-        OutputItemKind, StreamAccumulator, StreamedTextKind, ingest_output_item,
+        OutputItemKind, OutputItemTarget, StreamAccumulator, StreamedTextKind, ingest_output_item,
         ingest_response_object, item_kind, parse_call_item_id, parse_item_id_for_kind,
         parse_non_call_item_id,
     },
 };
 use crate::{
     config::LogicalCallIdAllocator,
-    error::{AzureError, ERROR_FORMAT},
+    error::{AzureError, ERROR_FORMAT, MalformedCorrelationKind},
     replay::{ReplayPayloadStore, frame_item},
 };
 
@@ -349,21 +349,25 @@ async fn process_sse_frame(
             ensure_acknowledged(acc, ctx, event_tx).await?;
             if let Some(item) = payload.get("item") {
                 if let Some(kind) = item_kind(item) {
+                    let output_index = parse_output_index(&payload)?;
                     let item_id =
                         parse_item_id_for_kind(item.get("id").and_then(Value::as_str), kind)?;
-                    let target_key = acc.resolve_item_key(
-                        kind,
-                        parse_output_index(&payload)?,
-                        item_id.as_ref(),
-                    )?;
+                    let call_id = (kind == OutputItemKind::FunctionCall)
+                        .then(|| item.get("call_id").and_then(Value::as_str))
+                        .flatten();
+                    let target_key =
+                        acc.resolve_item_key(kind, output_index, item_id.as_ref(), call_id)?;
                     ingest_output_item(
                         acc,
-                        target_key,
-                        kind,
-                        item_id.as_ref(),
+                        OutputItemTarget {
+                            slot_key: target_key,
+                            event_output_index: output_index,
+                            kind,
+                            item_id: item_id.as_ref(),
+                            is_final: false,
+                        },
                         item,
                         id_alloc,
-                        false,
                     )?;
                 }
             }
@@ -375,7 +379,24 @@ async fn process_sse_frame(
             let output_index = parse_output_index(&payload)?;
             let item_id = parse_call_item_id(payload.get("item_id").and_then(Value::as_str))?;
 
-            let call = acc.pending_call(output_index, item_id.as_ref(), id_alloc)?;
+            let (key, call) = acc.pending_call(output_index, item_id.as_ref(), id_alloc)?;
+            if call.final_arguments.is_some()
+                && output_index.is_some_and(|idx| idx != key.output_index)
+                && !delta.is_empty()
+            {
+                return Err(malformed_correlation(
+                    MalformedCorrelationKind::DuplicateCallId,
+                    vec![call.logical_call_id],
+                    call.raw_call_id.as_deref(),
+                    &format!(
+                        "repeated function call `{}` ({}) streamed arguments at output_index {} after final arguments were already recorded at output_index {}; batch rejected before execution",
+                        call.tool_name,
+                        call.logical_call_id,
+                        output_index.unwrap_or(key.output_index),
+                        key.output_index
+                    ),
+                ));
+            }
             call.arguments_buf.push_str(delta);
             let logical_call_id = call.logical_call_id;
             if !delta.is_empty() {
@@ -400,7 +421,8 @@ async fn process_sse_frame(
                 .filter(|args| !args.is_empty());
             let done_name = payload.get("name").and_then(Value::as_str);
 
-            let call = acc.pending_call(output_index, item_id.as_ref(), id_alloc)?;
+            let (key, call) = acc.pending_call(output_index, item_id.as_ref(), id_alloc)?;
+            call.check_repeated_call_conflict(key, output_index, done_args, done_name)?;
             if let Some(args) = done_args {
                 call.final_arguments = Some(args.to_owned());
             }
@@ -415,21 +437,25 @@ async fn process_sse_frame(
             ensure_acknowledged(acc, ctx, event_tx).await?;
             if let Some(item) = payload.get("item") {
                 if let Some(kind) = item_kind(item) {
+                    let output_index = parse_output_index(&payload)?;
                     let item_id =
                         parse_item_id_for_kind(item.get("id").and_then(Value::as_str), kind)?;
-                    let target_key = acc.resolve_item_key(
-                        kind,
-                        parse_output_index(&payload)?,
-                        item_id.as_ref(),
-                    )?;
+                    let call_id = (kind == OutputItemKind::FunctionCall)
+                        .then(|| item.get("call_id").and_then(Value::as_str))
+                        .flatten();
+                    let target_key =
+                        acc.resolve_item_key(kind, output_index, item_id.as_ref(), call_id)?;
                     ingest_output_item(
                         acc,
-                        target_key,
-                        kind,
-                        item_id.as_ref(),
+                        OutputItemTarget {
+                            slot_key: target_key,
+                            event_output_index: output_index,
+                            kind,
+                            item_id: item_id.as_ref(),
+                            is_final: true,
+                        },
                         item,
                         id_alloc,
-                        true,
                     )?;
                     if kind == OutputItemKind::Reasoning {
                         if let Some(item_json) = frame_item(trimmed) {

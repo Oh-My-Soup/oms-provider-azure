@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 mod finish;
 mod output_items;
+mod slot;
 mod stream;
 
 pub use finish::build_replay_attachments;
