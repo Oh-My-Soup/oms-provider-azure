@@ -4,7 +4,7 @@ use oms_contracts::{ContractError, LogicalCallId};
 pub use oms_provider_support::MalformedCorrelationKind;
 use oms_provider_support::{
     ErrorCodeField, ErrorScrub, ImageEncodeError, JsonErrorFormat, LogicalCallIdsExhausted,
-    REDACTED_CREDENTIAL, UnresolvedContribution, WireCallIdConflict,
+    REDACTED_CREDENTIAL, UnresolvedContribution, WireCallIdConflict, retry::StreamReceiverClosed,
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
@@ -170,6 +170,12 @@ impl From<LogicalCallIdsExhausted> for AzureError {
     }
 }
 
+impl From<StreamReceiverClosed> for AzureError {
+    fn from(_: StreamReceiverClosed) -> Self {
+        Self::StreamReceiverClosed
+    }
+}
+
 impl From<AzureError> for SdkError {
     fn from(err: AzureError) -> Self {
         match err {
@@ -181,6 +187,7 @@ impl From<AzureError> for SdkError {
                 ImageEncodeError::UnsupportedMediaType { .. }
                 | ImageEncodeError::EmptyPayload { .. }
                 | ImageEncodeError::PayloadTooLarge { .. }
+                | ImageEncodeError::NotContentAddressed { .. }
                 | ImageEncodeError::DigestMismatch(_) => Self::InvalidArgument(img_err.to_string()),
             },
             AzureError::StreamReceiverClosed => {

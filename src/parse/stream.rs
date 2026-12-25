@@ -7,7 +7,7 @@ use std::{
 };
 
 use oms_contracts::{ProviderEvent, ProviderTurnResult};
-use oms_provider_support::{ResponseBody, SseDecoder, SseUtf8Error};
+use oms_provider_support::{ResponseBody, SseDecoder, SseUtf8Error, retry::EventGate};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -16,7 +16,7 @@ use super::{
     finish::finalize_turn,
     output_items::{
         StreamAccumulator, StreamedTextKind, ingest_output_item, ingest_response_object,
-        reasoning_item,
+        parse_item_id, reasoning_item,
     },
 };
 use crate::{
@@ -24,109 +24,6 @@ use crate::{
     error::{AzureError, ERROR_FORMAT},
     replay::{ReplayPayloadStore, frame_item},
 };
-
-/// Completed gated response awaiting retry/empty-completion commit before flushing terminal events.
-pub(crate) struct GatedTurnOutput {
-    pub(crate) result: ProviderTurnResult,
-    pub(crate) deferred_events: Vec<ProviderEvent>,
-    pub(crate) emitted_any_delta: bool,
-}
-
-/// Failed gated response carrying whether any observable assistant delta was already forwarded.
-pub(crate) struct GatedTurnError {
-    pub(crate) error: AzureError,
-    pub(crate) emitted_any_delta: bool,
-}
-
-/// Pre-delta event gate tracking live assistant deltas while buffering `RequestAcknowledged`
-/// and terminal turn events until either a delta streams or the retry loop commits the attempt.
-pub(super) struct PreDeltaEventGate<'a> {
-    event_tx: &'a mpsc::Sender<ProviderEvent>,
-    pending_ack: Option<ProviderEvent>,
-    deferred_terminal: Vec<ProviderEvent>,
-    emitted_any_delta: bool,
-}
-
-impl<'a> PreDeltaEventGate<'a> {
-    const fn new(event_tx: &'a mpsc::Sender<ProviderEvent>) -> Self {
-        Self {
-            event_tx,
-            pending_ack: None,
-            deferred_terminal: Vec::new(),
-            emitted_any_delta: false,
-        }
-    }
-
-    async fn send(&mut self, event: ProviderEvent) -> Result<(), AzureError> {
-        if self.event_tx.is_closed() {
-            return Err(AzureError::StreamReceiverClosed);
-        }
-        match event {
-            ProviderEvent::RequestAcknowledged { .. } => {
-                if self.emitted_any_delta {
-                    send_direct(self.event_tx, event).await?;
-                } else {
-                    self.pending_ack = Some(event);
-                }
-            }
-            ProviderEvent::TextDelta { .. }
-            | ProviderEvent::ReasoningDelta { .. }
-            | ProviderEvent::ToolCallArgumentsDelta { .. }
-            | ProviderEvent::RefusalDiagnostic { .. } => {
-                if let Some(ack) = self.pending_ack.take() {
-                    send_direct(self.event_tx, ack).await?;
-                }
-                send_direct(self.event_tx, event).await?;
-                self.emitted_any_delta = true;
-            }
-            ProviderEvent::ToolCallProposed(_)
-            | ProviderEvent::UsageUpdate(_)
-            | ProviderEvent::ReplayAttachmentProduced(_)
-            | ProviderEvent::ContinuationUpdated(_)
-            | ProviderEvent::Completed(_) => {
-                if let Some(ack) = self.pending_ack.take() {
-                    self.deferred_terminal.push(ack);
-                }
-                self.deferred_terminal.push(event);
-            }
-        }
-        Ok(())
-    }
-
-    fn into_parts(mut self) -> (bool, Vec<ProviderEvent>) {
-        if let Some(ack) = self.pending_ack.take() {
-            self.deferred_terminal.insert(0, ack);
-        }
-        (self.emitted_any_delta, self.deferred_terminal)
-    }
-}
-
-/// Sink routing emitted [`ProviderEvent`]s either directly to `mpsc::Sender` or through
-/// [`PreDeltaEventGate`].
-pub(super) enum EventSink<'a, 'b> {
-    Direct(&'a mpsc::Sender<ProviderEvent>),
-    Gated(&'a mut PreDeltaEventGate<'b>),
-}
-
-impl EventSink<'_, '_> {
-    const fn event_tx(&self) -> &mpsc::Sender<ProviderEvent> {
-        match self {
-            Self::Direct(tx) => tx,
-            Self::Gated(gate) => gate.event_tx,
-        }
-    }
-
-    fn is_closed(&self) -> bool {
-        self.event_tx().is_closed()
-    }
-
-    async fn send(&mut self, event: ProviderEvent) -> Result<(), AzureError> {
-        match self {
-            Self::Direct(tx) => send_direct(tx, event).await,
-            Self::Gated(gate) => gate.send(event).await,
-        }
-    }
-}
 
 /// Race `future` against downstream [`ProviderEvent`] receiver closure, aborting immediately
 /// with [`AzureError::StreamReceiverClosed`] if the caller drops the receiver.
@@ -151,61 +48,48 @@ pub(crate) async fn race_receiver_closed<T>(
     .await
 }
 
-/// Read a successful response with pre-delta event gating so benign empty completions can be
-/// retried cleanly without emitting duplicate acknowledgement or terminal events (`R9`, `R13`).
+/// Read a successful response routed through a shared pre-delta [`EventGate`] so the first
+/// `RequestAcknowledged` arrives immediately while retries never duplicate acknowledgements
+/// or terminal events (`R9`, `R13`, `CS-85`).
 pub(crate) async fn parse_response_gated(
     body: ResponseBody,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
     event_tx: &mpsc::Sender<ProviderEvent>,
+    gate: &mut EventGate<'_>,
     replay_store: &dyn ReplayPayloadStore,
-) -> Result<GatedTurnOutput, GatedTurnError> {
-    let mut gate = PreDeltaEventGate::new(event_tx);
-    let outcome = {
-        let mut sink = EventSink::Gated(&mut gate);
-        parse_response_into_sink(body, ctx, id_alloc, &mut sink, replay_store).await
-    };
-    let (emitted_any_delta, deferred_events) = gate.into_parts();
-    match outcome {
-        Ok(result) => Ok(GatedTurnOutput {
-            result,
-            deferred_events,
-            emitted_any_delta,
-        }),
-        Err(error) => Err(GatedTurnError {
-            error,
-            emitted_any_delta,
-        }),
-    }
+) -> Result<ProviderTurnResult, AzureError> {
+    parse_response_into_gate(body, ctx, id_alloc, event_tx, gate, replay_store).await
 }
 
-async fn parse_response_into_sink(
+async fn parse_response_into_gate(
     mut body: ResponseBody,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    sink: &mut EventSink<'_, '_>,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+    gate: &mut EventGate<'_>,
     replay_store: &dyn ReplayPayloadStore,
 ) -> Result<ProviderTurnResult, AzureError> {
-    if sink.is_closed() {
+    if gate.is_receiver_closed() {
         return Err(AzureError::StreamReceiverClosed);
     }
-    if !race_receiver_closed(body.is_sse(), sink.event_tx()).await?? {
-        let json_bytes = race_receiver_closed(body.read_to_end(), sink.event_tx()).await??;
-        let acc = read_response_body(&json_bytes, ctx, id_alloc, sink).await?;
-        return finalize_turn(acc, ctx, sink, Some(replay_store)).await;
+    if !race_receiver_closed(body.is_sse(), event_tx).await?? {
+        let json_bytes = race_receiver_closed(body.read_to_end(), event_tx).await??;
+        let acc = read_response_body(&json_bytes, ctx, id_alloc, gate).await?;
+        return finalize_turn(acc, ctx, gate, Some(replay_store)).await;
     }
 
     let mut parser = AzureSseParser::new();
-    while let Some(chunk) = race_receiver_closed(body.next_chunk(), sink.event_tx()).await?? {
+    while let Some(chunk) = race_receiver_closed(body.next_chunk(), event_tx).await?? {
         if parser
-            .push_chunk_into_sink(&chunk, ctx, id_alloc, sink)
+            .push_chunk_into_gate(&chunk, ctx, id_alloc, gate)
             .await?
         {
             break;
         }
     }
     parser
-        .finish_into_sink(ctx, id_alloc, sink, Some(replay_store))
+        .finish_into_gate(ctx, id_alloc, gate, Some(replay_store))
         .await
 }
 
@@ -237,17 +121,17 @@ impl AzureSseParser {
         id_alloc: &LogicalCallIdAllocator,
         event_tx: &mpsc::Sender<ProviderEvent>,
     ) -> Result<bool, AzureError> {
-        let mut sink = EventSink::Direct(event_tx);
-        self.push_chunk_into_sink(chunk, ctx, id_alloc, &mut sink)
+        let mut gate = EventGate::passthrough(event_tx);
+        self.push_chunk_into_gate(chunk, ctx, id_alloc, &mut gate)
             .await
     }
 
-    async fn push_chunk_into_sink(
+    async fn push_chunk_into_gate(
         &mut self,
         chunk: &[u8],
         ctx: &ParseContext,
         id_alloc: &LogicalCallIdAllocator,
-        sink: &mut EventSink<'_, '_>,
+        sink: &mut EventGate<'_>,
     ) -> Result<bool, AzureError> {
         if self.done || chunk.is_empty() {
             return Ok(self.done);
@@ -282,18 +166,18 @@ impl AzureSseParser {
         id_alloc: &LogicalCallIdAllocator,
         event_tx: &mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, AzureError> {
-        let mut sink = EventSink::Direct(event_tx);
-        self.finish_into_sink(ctx, id_alloc, &mut sink, None).await
+        let mut gate = EventGate::passthrough(event_tx);
+        self.finish_into_gate(ctx, id_alloc, &mut gate, None).await
     }
 
-    async fn finish_into_sink(
+    async fn finish_into_gate(
         mut self,
         ctx: &ParseContext,
         id_alloc: &LogicalCallIdAllocator,
-        sink: &mut EventSink<'_, '_>,
+        sink: &mut EventGate<'_>,
         replay_store: Option<&dyn ReplayPayloadStore>,
     ) -> Result<ProviderTurnResult, AzureError> {
-        if sink.is_closed() {
+        if sink.is_receiver_closed() {
             return Err(AzureError::StreamReceiverClosed);
         }
         if !self.done {
@@ -390,7 +274,7 @@ async fn process_sse_frame(
     acc: &mut StreamAccumulator,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    sink: &mut EventSink<'_, '_>,
+    sink: &mut EventGate<'_>,
 ) -> Result<bool, AzureError> {
     let trimmed = data.trim();
     if trimmed.is_empty() {
@@ -427,8 +311,9 @@ async fn process_sse_frame(
             ensure_acknowledged(acc, ctx, sink).await?;
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             let output_index = parse_output_index(&payload)?;
-            let item_id = payload.get("item_id").and_then(Value::as_str);
-            if acc.push_text_delta(output_index, item_id, delta)? && !delta.is_empty() {
+            let item_id = parse_item_id(payload.get("item_id").and_then(Value::as_str))?;
+            acc.push_text_delta(output_index, item_id.as_ref(), delta)?;
+            if !delta.is_empty() {
                 send_event(
                     sink,
                     ProviderEvent::TextDelta {
@@ -443,8 +328,8 @@ async fn process_sse_frame(
             ensure_acknowledged(acc, ctx, sink).await?;
             if let Some(full_text) = payload.get("text").and_then(Value::as_str) {
                 let output_index = parse_output_index(&payload)?;
-                let item_id = payload.get("item_id").and_then(Value::as_str);
-                acc.finish_text(output_index, item_id, full_text)?;
+                let item_id = parse_item_id(payload.get("item_id").and_then(Value::as_str))?;
+                acc.finish_text(output_index, item_id.as_ref(), full_text)?;
             }
         }
 
@@ -453,16 +338,15 @@ async fn process_sse_frame(
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             if !delta.is_empty() {
                 let output_index = parse_output_index(&payload)?;
-                let item_id = payload.get("item_id").and_then(Value::as_str);
-                if acc.push_reasoning_delta(output_index, item_id, delta)? {
-                    send_event(
-                        sink,
-                        ProviderEvent::ReasoningDelta {
-                            delta: delta.to_owned(),
-                        },
-                    )
-                    .await?;
-                }
+                let item_id = parse_item_id(payload.get("item_id").and_then(Value::as_str))?;
+                acc.push_reasoning_delta(output_index, item_id.as_ref(), delta)?;
+                send_event(
+                    sink,
+                    ProviderEvent::ReasoningDelta {
+                        delta: delta.to_owned(),
+                    },
+                )
+                .await?;
             }
         }
 
@@ -470,8 +354,8 @@ async fn process_sse_frame(
             ensure_acknowledged(acc, ctx, sink).await?;
             if let Some(full_text) = payload.get("text").and_then(Value::as_str) {
                 let output_index = parse_output_index(&payload)?;
-                let item_id = payload.get("item_id").and_then(Value::as_str);
-                acc.finish_reasoning(output_index, item_id, full_text)?;
+                let item_id = parse_item_id(payload.get("item_id").and_then(Value::as_str))?;
+                acc.finish_reasoning(output_index, item_id.as_ref(), full_text)?;
             }
         }
 
@@ -503,10 +387,11 @@ async fn process_sse_frame(
 
         "response.output_item.added" => {
             ensure_acknowledged(acc, ctx, sink).await?;
-            let item_id = payload.pointer("/item/id").and_then(Value::as_str);
-            let output_index = acc.resolve_index(parse_output_index(&payload)?, item_id)?;
+            let item_id = parse_item_id(payload.pointer("/item/id").and_then(Value::as_str))?;
+            let output_index =
+                acc.resolve_index(parse_output_index(&payload)?, item_id.as_ref())?;
             if let Some(item) = payload.get("item") {
-                ingest_output_item(acc, output_index, item, id_alloc, false)?;
+                ingest_output_item(acc, output_index, item_id.as_ref(), item, id_alloc, false)?;
             }
         }
 
@@ -514,9 +399,9 @@ async fn process_sse_frame(
             ensure_acknowledged(acc, ctx, sink).await?;
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             let output_index = parse_output_index(&payload)?;
-            let item_id = payload.get("item_id").and_then(Value::as_str);
+            let item_id = parse_item_id(payload.get("item_id").and_then(Value::as_str))?;
 
-            let call = acc.pending_call(output_index, item_id, id_alloc)?;
+            let call = acc.pending_call(output_index, item_id.as_ref(), id_alloc)?;
             call.arguments_buf.push_str(delta);
             let logical_call_id = call.logical_call_id;
             if !delta.is_empty() {
@@ -534,14 +419,14 @@ async fn process_sse_frame(
         "response.function_call_arguments.done" => {
             ensure_acknowledged(acc, ctx, sink).await?;
             let output_index = parse_output_index(&payload)?;
-            let item_id = payload.get("item_id").and_then(Value::as_str);
+            let item_id = parse_item_id(payload.get("item_id").and_then(Value::as_str))?;
             let done_args = payload
                 .get("arguments")
                 .and_then(Value::as_str)
                 .filter(|args| !args.is_empty());
             let done_name = payload.get("name").and_then(Value::as_str);
 
-            let call = acc.pending_call(output_index, item_id, id_alloc)?;
+            let call = acc.pending_call(output_index, item_id.as_ref(), id_alloc)?;
             if let Some(args) = done_args {
                 call.final_arguments = Some(args.to_owned());
             }
@@ -555,33 +440,39 @@ async fn process_sse_frame(
         "response.output_item.done" => {
             ensure_acknowledged(acc, ctx, sink).await?;
             if let Some(item) = payload.get("item") {
-                let item_id = item.get("id").and_then(Value::as_str);
+                let item_id = parse_item_id(item.get("id").and_then(Value::as_str))?;
                 let explicit_index = parse_output_index(&payload)?;
                 let output_index = match item.get("type").and_then(Value::as_str) {
-                    Some("message") => acc.resolve_streamed_item_index(
+                    Some("message") => acc.resolve_stream_index(
                         StreamedTextKind::Text,
                         explicit_index,
-                        item_id,
+                        item_id.as_ref(),
                     )?,
-                    Some("reasoning") => acc.resolve_streamed_item_index(
+                    Some("reasoning") => acc.resolve_stream_index(
                         StreamedTextKind::Reasoning,
                         explicit_index,
-                        item_id,
+                        item_id.as_ref(),
                     )?,
-                    _ => acc.resolve_index(explicit_index, item_id)?,
+                    _ => acc.resolve_index(explicit_index, item_id.as_ref())?,
                 };
-                ingest_output_item(acc, output_index, item, id_alloc, true)?;
-                if let Some(item_json) = reasoning_item(item).and_then(|_| frame_item(trimmed)) {
-                    acc.keep_signed_item(output_index, item_json);
+                if let Some(stored_index) =
+                    ingest_output_item(acc, output_index, item_id.as_ref(), item, id_alloc, true)?
+                {
+                    if let Some(item_json) = reasoning_item(item).and_then(|_| frame_item(trimmed))
+                    {
+                        acc.keep_signed_item(stored_index, item_json);
+                    }
                 }
             }
         }
 
-        "response.completed" | "response.incomplete" => {
+        "response.completed" | "response.incomplete" | "response.cancelled" => {
             let response = payload.get("response").unwrap_or(&payload);
             ingest_response_object(acc, response, trimmed, ctx, id_alloc, sink, false).await?;
             if event_type == "response.incomplete" {
                 acc.status.get_or_insert_with(|| "incomplete".to_owned());
+            } else if event_type == "response.cancelled" {
+                acc.status = Some("cancelled".to_owned());
             }
             return Ok(true);
         }
@@ -614,16 +505,16 @@ pub async fn parse_responses_body(
     id_alloc: &LogicalCallIdAllocator,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, AzureError> {
-    let mut sink = EventSink::Direct(event_tx);
-    let acc = read_response_body(json_bytes, ctx, id_alloc, &mut sink).await?;
-    finalize_turn(acc, ctx, &mut sink, None).await
+    let mut gate = EventGate::passthrough(event_tx);
+    let acc = read_response_body(json_bytes, ctx, id_alloc, &mut gate).await?;
+    finalize_turn(acc, ctx, &mut gate, None).await
 }
 
 async fn read_response_body(
     json_bytes: &[u8],
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    sink: &mut EventSink<'_, '_>,
+    sink: &mut EventGate<'_>,
 ) -> Result<StreamAccumulator, AzureError> {
     let payload: Value = serde_json::from_slice(json_bytes).map_err(|err| {
         AzureError::MalformedResponse(format!("invalid JSON response body: {err}"))
@@ -642,8 +533,10 @@ async fn read_response_body(
         return Err(AzureError::ProviderResponseFailed { code, message });
     }
 
-    let mut acc = StreamAccumulator::default();
-    acc.seen_any_event = true;
+    let mut acc = StreamAccumulator {
+        seen_any_event: true,
+        ..StreamAccumulator::default()
+    };
 
     let json = std::str::from_utf8(json_bytes).unwrap_or_default();
     ingest_response_object(&mut acc, &payload, json, ctx, id_alloc, sink, true).await?;
@@ -653,7 +546,7 @@ async fn read_response_body(
 pub(super) async fn ensure_acknowledged(
     acc: &mut StreamAccumulator,
     ctx: &ParseContext,
-    sink: &mut EventSink<'_, '_>,
+    sink: &mut EventGate<'_>,
 ) -> Result<(), AzureError> {
     if !acc.acknowledged {
         acc.acknowledged = true;
@@ -670,20 +563,10 @@ pub(super) async fn ensure_acknowledged(
 }
 
 pub(super) async fn send_event(
-    sink: &mut EventSink<'_, '_>,
+    sink: &mut EventGate<'_>,
     event: ProviderEvent,
 ) -> Result<(), AzureError> {
-    sink.send(event).await
-}
-
-async fn send_direct(
-    event_tx: &mpsc::Sender<ProviderEvent>,
-    event: ProviderEvent,
-) -> Result<(), AzureError> {
-    event_tx
-        .send(event)
-        .await
-        .map_err(|_| AzureError::StreamReceiverClosed)
+    sink.send(event).await.map_err(AzureError::from)
 }
 
 #[cfg(test)]
@@ -697,24 +580,26 @@ mod tests {
         let (event_tx, event_rx) = mpsc::channel(4);
         drop(event_rx);
 
-        let mut gate = PreDeltaEventGate::new(&event_tx);
-        let ack_err = gate
-            .send(ProviderEvent::RequestAcknowledged {
+        let mut gate = EventGate::pre_delta(&event_tx);
+        let ack_err = send_event(
+            &mut gate,
+            ProviderEvent::RequestAcknowledged {
                 response_id: Some("resp_closed".to_owned()),
                 acknowledged_at_unix_ms: 1_700_800_000_000,
-            })
-            .await
-            .unwrap_err();
+            },
+        )
+        .await
+        .unwrap_err();
         assert_eq!(ack_err, AzureError::StreamReceiverClosed);
 
-        let usage_err = gate
-            .send(ProviderEvent::UsageUpdate(TokenUsage::default()))
+        let usage_err = send_event(&mut gate, ProviderEvent::UsageUpdate(TokenUsage::default()))
             .await
             .unwrap_err();
         assert_eq!(usage_err, AzureError::StreamReceiverClosed);
 
-        let completed_err = gate
-            .send(ProviderEvent::Completed(ProviderTurnResult {
+        let completed_err = send_event(
+            &mut gate,
+            ProviderEvent::Completed(ProviderTurnResult {
                 response_id: Some("resp_closed".to_owned()),
                 assistant_content: Vec::new(),
                 tool_calls: Vec::new(),
@@ -722,9 +607,10 @@ mod tests {
                 usage: TokenUsage::default(),
                 replay_attachments: Vec::new(),
                 continuation: None,
-            }))
-            .await
-            .unwrap_err();
+            }),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(completed_err, AzureError::StreamReceiverClosed);
     }
 }

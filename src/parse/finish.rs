@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 use oms_contracts::{
     ContentBlock, Continuation, ExecutionOwner, LogicalCallId, ModuleId,
     PROVIDER_ATTACHMENT_VERSION, ProviderCallId, ProviderEvent, ProviderFinishReason,
-    ProviderItemId, ProviderTurnResult, ReplayAttachment, ReplayMode, ToolCallSpec,
+    ProviderTurnResult, ReplayAttachment, ReplayMode, ToolCallSpec,
 };
 use oms_provider_support::{
-    NativeCall, NativeCallIdFault, check_native_call_ids, store_verified_payload,
+    NativeCall, NativeCallIdFault, check_native_call_ids, retry::EventGate, store_verified_payload,
 };
 use serde::de::IgnoredAny;
 use serde_json::{Value, json};
@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use super::{
     AzureCallCorrelation, AzureReplayPayload, ParseContext,
     output_items::{OutputItemState, StreamAccumulator},
-    stream::{EventSink, send_event},
+    stream::send_event,
 };
 use crate::{
     config::PROVIDER_MODULE_ID,
@@ -43,7 +43,7 @@ pub(super) fn malformed_correlation(
 pub(super) async fn finalize_turn(
     mut acc: StreamAccumulator,
     ctx: &ParseContext,
-    sink: &mut EventSink<'_, '_>,
+    sink: &mut EventGate<'_>,
     replay_store: Option<&dyn ReplayPayloadStore>,
 ) -> Result<ProviderTurnResult, AzureError> {
     let usage = acc.usage.unwrap_or_default();
@@ -106,6 +106,46 @@ pub(super) async fn finalize_turn(
         return Ok(result);
     }
 
+    // A cancelled or otherwise abnormally terminated turn never proposes tool calls,
+    // produces replay attachments, or establishes a continuation.
+    if let Some(finish_reason) =
+        aborted_responses_finish_reason(acc.status.as_deref(), acc.incomplete_reason.as_deref())
+    {
+        let mut assistant_content: Vec<ContentBlock> = Vec::new();
+        for item_state in acc.items.into_values() {
+            match item_state {
+                OutputItemState::Text { text, .. } if !text.is_empty() => {
+                    assistant_content.push(ContentBlock::Text { text });
+                }
+                OutputItemState::Reasoning {
+                    text, signature, ..
+                } if !text.is_empty() || signature.is_some() => {
+                    assistant_content.push(ContentBlock::Reasoning { text, signature });
+                }
+                OutputItemState::Text { .. }
+                | OutputItemState::Reasoning { .. }
+                | OutputItemState::FunctionCall(_)
+                | OutputItemState::ProviderCall { .. } => {}
+            }
+        }
+
+        if has_usage {
+            send_event(sink, ProviderEvent::UsageUpdate(usage)).await?;
+        }
+
+        let result = ProviderTurnResult {
+            response_id: acc.response_id,
+            assistant_content,
+            tool_calls: Vec::new(),
+            finish_reason,
+            usage,
+            replay_attachments: Vec::new(),
+            continuation: None,
+        };
+        send_event(sink, ProviderEvent::Completed(result.clone())).await?;
+        return Ok(result);
+    }
+
     // RFC-0001 B4 / Scenario 2: Validate native `call_id` correlation across the ENTIRE
     // host-owned batch BEFORE emitting ANY `ToolCallProposed` or `Completed` event.
     validate_host_call_batch(&acc.items)?;
@@ -129,7 +169,7 @@ pub(super) async fn finalize_turn(
 
     for (_output_index, item_state) in acc.items {
         match item_state {
-            OutputItemState::Text { text } => {
+            OutputItemState::Text { text, .. } => {
                 if !text.is_empty() {
                     assistant_content.push(ContentBlock::Text { text });
                 }
@@ -138,6 +178,7 @@ pub(super) async fn finalize_turn(
                 text,
                 signature,
                 signed_item,
+                ..
             } => {
                 signed_items.extend(signed_item);
                 if !text.is_empty() || signature.is_some() {
@@ -170,16 +211,6 @@ pub(super) async fn finalize_turn(
                     )
                 })?;
 
-                let provider_item_id = match fc
-                    .raw_item_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                {
-                    Some(raw) => Some(ProviderItemId::new(raw)?),
-                    None => None,
-                };
-
                 let raw_args = fc.arguments();
                 let arguments_json: Value = if raw_args.is_empty() {
                     json!({})
@@ -203,7 +234,7 @@ pub(super) async fn finalize_turn(
                 let spec = ToolCallSpec {
                     logical_call_id: fc.logical_call_id,
                     provider_call_id: Some(provider_call_id),
-                    provider_item_id,
+                    provider_item_id: fc.provider_item_id,
                     execution_owner: ExecutionOwner::Host,
                     tool_name: fc.tool_name,
                     arguments_json,
@@ -218,18 +249,10 @@ pub(super) async fn finalize_turn(
                 tool_name,
                 arguments_json,
             } => {
-                let item_id = match provider_item_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                {
-                    Some(raw) => Some(ProviderItemId::new(raw)?),
-                    None => None,
-                };
                 let spec = ToolCallSpec {
                     logical_call_id,
                     provider_call_id: None,
-                    provider_item_id: item_id,
+                    provider_item_id,
                     execution_owner: ExecutionOwner::Provider,
                     tool_name,
                     arguments_json,
@@ -450,6 +473,23 @@ pub fn build_replay_attachments(
     Ok(attachments)
 }
 
+/// Non-normal Responses termination statuses that must never propose or execute tool calls.
+fn aborted_responses_finish_reason(
+    status: Option<&str>,
+    incomplete_reason: Option<&str>,
+) -> Option<ProviderFinishReason> {
+    match status {
+        Some("cancelled") => return Some(ProviderFinishReason::Cancelled),
+        Some("completed" | "incomplete" | "content_filter") | None => {}
+        Some(_) => return Some(ProviderFinishReason::Error),
+    }
+    match incomplete_reason {
+        None | Some("max_output_tokens" | "content_filter") => None,
+        Some("cancelled") => Some(ProviderFinishReason::Cancelled),
+        Some(_) => Some(ProviderFinishReason::Error),
+    }
+}
+
 fn determine_finish_reason(
     has_host_tool_calls: bool,
     status: Option<&str>,
@@ -462,16 +502,17 @@ fn determine_finish_reason(
     if had_refusal {
         return ProviderFinishReason::Refusal;
     }
+    if let Some(aborted) = aborted_responses_finish_reason(status, incomplete_reason) {
+        return aborted;
+    }
     if has_host_tool_calls {
         return ProviderFinishReason::ToolCalls;
     }
-    if let Some(st) = status {
-        match st {
-            "incomplete" => return ProviderFinishReason::Length,
-            "cancelled" => return ProviderFinishReason::Cancelled,
-            "failed" => return ProviderFinishReason::Error,
-            _ => {}
-        }
+    if status == Some("incomplete") || incomplete_reason == Some("max_output_tokens") {
+        return ProviderFinishReason::Length;
     }
-    ProviderFinishReason::Stop
+    match status {
+        Some("completed") | None => ProviderFinishReason::Stop,
+        Some(_) => ProviderFinishReason::Error,
+    }
 }

@@ -1,10 +1,12 @@
-//! Wave 1A parity regression tests for `oms-provider-azure`:
+//! Integration tests for `oms-provider-azure`:
 //! - Shared pre-delta transient HTTP retry (`408`/`424`/`429`/`500`/`502`/`503`/`504`/`529`),
 //!   `Retry-After` / `retry-after-ms`, `x-should-retry`, zero-quota `429`, and `RedirectPolicy::DenyAll`
-//! - Non-retry invariant once any observable assistant delta is emitted (`R9`, `R13`)
+//! - Turn-start epoch snapshotting, non-retry of `TimedOut` or post-delta failures (`R9`, `R13`),
+//!   and delivery of `RequestAcknowledged` on pre-delta failed responses
 //! - Safe benign empty-completion retry via `evaluate_empty_completion_retry`
-//! - Native multimodal `ImageRef` wire encoding (`input_image` data URIs) + fail-closed validation
-//! - Wave 0 `ModelRequestOptions` (`ServiceTier`, `CacheRetention`, `SamplingParams`) via
+//! - Native multimodal `ImageRef` wire encoding (`input_image` data URIs) with placeholder fallback
+//!   when no resolver or blob is available, and fail-closed digest/MIME/size validation
+//! - `ModelRequestOptions` (`ServiceTier`, `CacheRetention`, `SamplingParams`) via
 //!   `Provider::stream_turn_with_options`.
 
 #![forbid(unsafe_code)]
@@ -158,7 +160,8 @@ fn build_scoped_broker(
 
     let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
         .expect("broker")
-        .with_redactor(redactor);
+        .with_redactor(redactor)
+        .expect("attach redactor");
     broker.register_secret(entry).expect("register secret");
 
     (handle, Arc::new(broker))
@@ -273,10 +276,10 @@ impl HttpCredentialBroker for QueuedStreamBroker {
 
 fn sample_config() -> AzureOpenAiResponsesConfig {
     AzureOpenAiResponsesConfig::from_resource(
-        "contoso-wave1",
+        "contoso-test",
         "gpt-5.4",
-        ProviderAccountAffinity::new("acct-wave1").unwrap(),
-        SecretHandleId::new("azure-wave1-key").unwrap(),
+        ProviderAccountAffinity::new("acct-azure-test").unwrap(),
+        SecretHandleId::new("azure-test-key").unwrap(),
     )
 }
 
@@ -317,8 +320,8 @@ fn basic_plan(messages: Vec<CanonicalMessage>) -> ProviderRequestPlan {
         projection_constraints: None,
         cache_routing_key: None,
         prefix_fingerprint: None,
-        authorization_domain: AuthorizationDomain::new("domain-wave1").unwrap(),
-        plan_digest: ContentDigest::sha256_of(b"wave1-plan"),
+        authorization_domain: AuthorizationDomain::new("domain-azure-test").unwrap(),
+        plan_digest: ContentDigest::sha256_of(b"azure-test-plan"),
     }
 }
 
@@ -527,12 +530,14 @@ async fn pre_delta_transient_429_529_503_retry_honors_retry_after_and_scoped_bro
 }
 
 #[tokio::test]
-async fn pre_delta_retry_handles_all_transient_codes_imf_fixdate_and_fresh_epochs() {
+async fn pre_delta_retry_handles_all_transient_codes_imf_fixdate_and_preserves_turn_epoch_snapshot()
+{
     // 2025-05-01T12:00:05 GMT = 1_746_100_805_000 ms; 60ms before target so IMF-fixdate sleeps 60ms.
     let now_unix_ms = 1_746_100_804_940;
     let imf_retry_after = "Thu, 01 May 2025 12:00:05 GMT";
 
-    // Test every remaining retryable status code (408, 424, 500, 502, 504).
+    // Test every remaining retryable status code (408, 424, 500, 502, 504) and confirm the
+    // turn-start epoch snapshot is preserved across retries so a live epoch fence catches changes.
     for status in [408u16, 424, 500, 502, 504] {
         let broker = Arc::new(QueuedStreamBroker::default());
         broker.push_body(status, &[], r#"{"error":{"message":"transient"}}"#);
@@ -571,9 +576,9 @@ async fn pre_delta_retry_handles_all_transient_codes_imf_fixdate_and_fresh_epoch
         let captured = broker.captured_requests();
         assert_eq!(captured.len(), 2, "status {status}");
         assert_eq!(captured[0].lease_epoch, LeaseEpoch::new(1));
-        assert_eq!(captured[1].lease_epoch, LeaseEpoch::new(9));
-        assert_eq!(captured[1].policy_epoch, PolicyEpoch::new(10));
-        assert_eq!(captured[1].capability_epoch, CapabilityEpoch::new(11));
+        assert_eq!(captured[1].lease_epoch, LeaseEpoch::new(1));
+        assert_eq!(captured[1].policy_epoch, PolicyEpoch::new(2));
+        assert_eq!(captured[1].capability_epoch, CapabilityEpoch::new(3));
     }
 
     // Verify IMF-fixdate Retry-After parses cleanly and waits at least the 60ms delta.
@@ -720,14 +725,35 @@ async fn non_retryable_headers_zero_quota_and_deny_all_redirect_never_retry() {
 }
 
 #[tokio::test]
-async fn mid_stream_failure_after_any_delta_never_retries_while_pre_delta_timeout_retries() {
-    // 1. Pre-delta SdkError::TimedOut retries cleanly and succeeds on attempt 2.
+async fn timeout_never_retries_while_pre_response_connection_loss_retries_and_pre_delta_failure_delivers_ack()
+ {
+    // 1. Pre-response SdkError::TimedOut must NOT retry (the request may still be running on Azure).
+    let timeout_broker = Arc::new(QueuedStreamBroker::default());
+    timeout_broker.push_error(SdkError::TimedOut("request timed out".to_owned()));
+    timeout_broker.push_body(
+        200,
+        &[("content-type", "text/event-stream")],
+        &sse_text_response("resp_never_sent", "Should not run"),
+    );
+    let timeout_provider =
+        AzureOpenAiResponsesProvider::new(sample_config(), timeout_broker.clone())
+            .unwrap()
+            .with_retry_policy(fast_retry_policy());
+    let (tx_to, _rx_to) = mpsc::channel(16);
+    let to_err = timeout_provider
+        .stream_turn_typed(simple_text_plan("ping"), tx_to)
+        .await
+        .expect_err("TimedOut must not retry");
+    assert!(matches!(to_err, AzureError::Broker(SdkError::TimedOut(_))));
+    assert_eq!(timeout_broker.request_count(), 1);
+
+    // 1b. Pre-response SdkError::ConnectionLost retries cleanly and succeeds on attempt 2.
     let pre_delta_broker = Arc::new(QueuedStreamBroker::default());
-    pre_delta_broker.push_error(SdkError::TimedOut("connect timed out".to_owned()));
+    pre_delta_broker.push_error(SdkError::connection_lost("connection reset before headers"));
     pre_delta_broker.push_body(
         200,
         &[("content-type", "text/event-stream")],
-        &sse_text_response("resp_pre_ok", "Recovered from pre-delta timeout"),
+        &sse_text_response("resp_pre_ok", "Recovered from pre-response reset"),
     );
     let provider = AzureOpenAiResponsesProvider::new(sample_config(), pre_delta_broker.clone())
         .unwrap()
@@ -736,9 +762,52 @@ async fn mid_stream_failure_after_any_delta_never_retries_while_pre_delta_timeou
     let recovered = provider
         .stream_turn_typed(simple_text_plan("ping"), tx)
         .await
-        .expect("pre-delta timeout must retry");
+        .expect("pre-response connection loss must retry");
     assert_eq!(recovered.response_id.as_deref(), Some("resp_pre_ok"));
     assert_eq!(pre_delta_broker.request_count(), 2);
+
+    // 1c. Response that receives `response.created` and then `response.failed` before any delta
+    //     MUST still deliver `RequestAcknowledged` so the runtime records `Acknowledged` rather
+    //     than `DeliveryUnknown`.
+    let failed_after_ack = [
+        sse_frame(&json!({
+            "type": "response.created",
+            "response": { "id": "resp_ack_then_failed", "status": "in_progress" }
+        })),
+        sse_frame(&json!({
+            "type": "response.failed",
+            "response": {
+                "id": "resp_ack_then_failed",
+                "status": "failed",
+                "error": { "code": "invalid_prompt", "message": "Prompt failed" }
+            }
+        })),
+    ]
+    .concat();
+    let ack_fail_broker = Arc::new(QueuedStreamBroker::default());
+    ack_fail_broker.push_body(
+        200,
+        &[("content-type", "text/event-stream")],
+        &failed_after_ack,
+    );
+    let ack_fail_provider =
+        AzureOpenAiResponsesProvider::new(sample_config(), ack_fail_broker.clone())
+            .unwrap()
+            .with_retry_policy(fast_retry_policy());
+    let (tx_ack, rx_ack) = mpsc::channel(16);
+    let ack_err = ack_fail_provider
+        .stream_turn_typed(simple_text_plan("fail after ack"), tx_ack)
+        .await
+        .expect_err("response.failed must return an error");
+    let ack_events = drain_events(rx_ack).await;
+    assert!(matches!(ack_err, AzureError::ProviderResponseFailed { .. }));
+    assert!(ack_events.iter().any(|ev| matches!(
+        ev,
+        ProviderEvent::RequestAcknowledged {
+            response_id: Some(id),
+            ..
+        } if id == "resp_ack_then_failed"
+    )));
 
     // 2. Post-delta SdkError::TimedOut after TextDelta NEVER retries (R9, R13).
     let post_text_broker = Arc::new(QueuedStreamBroker::default());
@@ -875,7 +944,7 @@ async fn benign_empty_completion_retries_cleanly_without_duplicate_events_and_en
         ProviderEvent::RequestAcknowledged {
             response_id: Some(id),
             ..
-        } if id == "resp_good_2"
+        } if id == "resp_empty_1"
     )));
     assert_eq!(
         events
@@ -1041,7 +1110,7 @@ async fn multimodal_image_ref_encodes_native_input_image_data_uri_over_live_http
     let png_ref = BlobRef::new(format!("blob:sha256:{}", png_digest.as_hex())).unwrap();
 
     let webp_bytes = b"RIFF\x00\x00\x00\x00WEBP".to_vec();
-    let webp_ref = BlobRef::new("blob:tool-screenshot-webp").unwrap();
+    let webp_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&webp_bytes));
 
     let mut image_resolver = InMemoryImagePayloadResolver::new();
     image_resolver.insert(png_ref.clone(), png_bytes);
@@ -1210,10 +1279,7 @@ async fn multimodal_image_ref_fails_closed_on_invalid_mime_oversized_corrupt_or_
     let cfg = sample_config();
     let ok_ref = BlobRef::new("blob:img-ok").unwrap();
 
-    // 1. Missing resolver fails closed with typed MissingPayload and sends zero HTTP requests.
-    let broker = Arc::new(QueuedStreamBroker::default());
-    let provider_no_resolver =
-        AzureOpenAiResponsesProvider::new(cfg.clone(), broker.clone()).unwrap();
+    // 1. Missing resolver and missing blob preserve the text placeholder instead of wedging the session.
     let img_plan = basic_plan(vec![user_message(
         1,
         vec![ContentBlock::ImageRef {
@@ -1221,19 +1287,32 @@ async fn multimodal_image_ref_fails_closed_on_invalid_mime_oversized_corrupt_or_
             media_type: "image/png".to_owned(),
         }],
     )]);
-    let (tx, _rx) = mpsc::channel(8);
-    let err = provider_no_resolver
-        .stream_turn_typed(img_plan.clone(), tx)
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        AzureError::ImageEncode(ImageEncodeError::MissingPayload { .. })
-    ));
-    assert_eq!(broker.request_count(), 0);
-    assert!(matches!(SdkError::from(err), SdkError::NotFound(_)));
+    let no_resolver_encoded = encode_azure_responses_request_with_options(
+        &cfg,
+        &img_plan,
+        &EncodeOptions::new(1_700_800_000_000),
+    )
+    .expect("missing resolver must fall back to text placeholder");
+    assert_eq!(
+        no_resolver_encoded.body["input"][0]["content"][0],
+        json!({ "type": "input_text", "text": "[image_ref: image/png blob:img-ok]" })
+    );
 
-    // 2. Disallowed MIME types fail closed even when no resolver is configured.
+    let empty_resolver = InMemoryImagePayloadResolver::new();
+    let missing_blob_encoded = encode_azure_responses_request_with_options(
+        &cfg,
+        &img_plan,
+        &EncodeOptions::new(1_700_800_000_000).with_image_resolver(&empty_resolver),
+    )
+    .expect("missing blob must fall back to text placeholder");
+    assert_eq!(
+        missing_blob_encoded.body["input"][0]["content"][0],
+        json!({ "type": "input_text", "text": "[image_ref: image/png blob:img-ok]" })
+    );
+
+    // 2. Disallowed MIME types fail closed when an image resolver is configured.
+    let mut mime_resolver = InMemoryImagePayloadResolver::new();
+    mime_resolver.insert(ok_ref.clone(), b"raw-bytes".to_vec());
     for bad_mime in [
         "image/svg+xml",
         "image/jpg",
@@ -1250,7 +1329,7 @@ async fn multimodal_image_ref_fails_closed_on_invalid_mime_oversized_corrupt_or_
         let err = encode_azure_responses_request_with_options(
             &cfg,
             &bad_plan,
-            &EncodeOptions::new(1_700_800_000_000),
+            &EncodeOptions::new(1_700_800_000_000).with_image_resolver(&mime_resolver),
         )
         .unwrap_err();
         assert!(
@@ -1331,7 +1410,7 @@ async fn multimodal_image_ref_fails_closed_on_invalid_mime_oversized_corrupt_or_
 }
 
 // ============================================================================
-// Deliverable 3: Wave 0 `ModelRequestOptions` Support + Backwards Compatibility
+// Deliverable 3: `ModelRequestOptions` Support + Backwards Compatibility
 // ============================================================================
 
 #[tokio::test]
@@ -1390,7 +1469,7 @@ async fn stream_turn_with_options_maps_service_tier_cache_retention_and_sampling
         .unwrap();
     let (tx1, _rx1) = mpsc::channel(16);
     provider
-        .stream_turn_with_options(simple_text_plan("fast"), opts_fast, tx1)
+        .stream_turn_with_options(simple_text_plan("fast").with_options(opts_fast), tx1)
         .await
         .unwrap();
 
@@ -1400,7 +1479,7 @@ async fn stream_turn_with_options_maps_service_tier_cache_retention_and_sampling
         .with_cache_retention(CacheRetention::Ephemeral);
     let (tx2, _rx2) = mpsc::channel(16);
     provider
-        .stream_turn_with_options(simple_text_plan("slow"), opts_slow, tx2)
+        .stream_turn_with_options(simple_text_plan("slow").with_options(opts_slow), tx2)
         .await
         .unwrap();
 
@@ -1408,7 +1487,7 @@ async fn stream_turn_with_options_maps_service_tier_cache_retention_and_sampling
     let opts_ultra = ModelRequestOptions::new().with_service_tier(ServiceTier::UltraFast);
     let (tx3, _rx3) = mpsc::channel(16);
     provider
-        .stream_turn_with_options(simple_text_plan("ultra"), opts_ultra, tx3)
+        .stream_turn_with_options(simple_text_plan("ultra").with_options(opts_ultra), tx3)
         .await
         .unwrap();
 
@@ -1488,7 +1567,7 @@ async fn service_tier_change_via_model_request_options_triggers_clean_continuati
     let opts_fast = ModelRequestOptions::new().with_service_tier(ServiceTier::Fast);
     let (tx1, _rx1) = mpsc::channel(16);
     let res1 = provider
-        .stream_turn_with_options(plan1.clone(), opts_fast, tx1)
+        .stream_turn_with_options(plan1.clone().with_options(opts_fast), tx1)
         .await
         .unwrap();
     assert!(res1.continuation.is_some());
@@ -1532,7 +1611,7 @@ async fn service_tier_change_via_model_request_options_triggers_clean_continuati
 
     let (tx2, _rx2) = mpsc::channel(16);
     let res2 = provider
-        .stream_turn_with_options(plan2, opts_slow, tx2)
+        .stream_turn_with_options(plan2.with_options(opts_slow), tx2)
         .await
         .unwrap();
     assert_eq!(res2.response_id.as_deref(), Some("resp_slow_2"));
@@ -1792,8 +1871,8 @@ async fn dropping_event_receiver_during_retry_backoff_aborts_promptly_without_se
     let live_handle = tokio::spawn(async move {
         live_provider_task
             .stream_turn_with_options(
-                simple_text_plan("cancel live 503 backoff"),
-                ModelRequestOptions::default(),
+                simple_text_plan("cancel live 503 backoff")
+                    .with_options(ModelRequestOptions::default()),
                 tx_live,
             )
             .await
