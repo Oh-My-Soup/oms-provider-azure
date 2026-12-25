@@ -97,21 +97,21 @@ pub(super) async fn finalize_turn(
             send_event(sink, ProviderEvent::Completed(result.clone())).await?;
             return Ok(result);
         }
+        // The provider retries some codes of `ProviderResponseFailed`. The status and the reason
+        // are no such codes, even when they have the same text.
         ResponseEnd::UnexpectedStatus(status) => {
-            return Err(AzureError::ProviderResponseFailed {
-                code: Some(scrub_error_label(status)),
-                message: scrub_error_message(&format!(
+            return Err(AzureError::MalformedResponse(scrub_error_message(
+                &format!(
                     "Azure OpenAI response ended with non-terminal or unexpected status `{status}`"
-                )),
-            });
+                ),
+            )));
         }
         ResponseEnd::UnexpectedReason(reason) => {
-            return Err(AzureError::ProviderResponseFailed {
-                code: Some(scrub_error_label(reason)),
-                message: scrub_error_message(&format!(
+            return Err(AzureError::MalformedResponse(scrub_error_message(
+                &format!(
                     "Azure OpenAI response ended with unexpected incomplete reason `{reason}`"
-                )),
-            });
+                ),
+            )));
         }
         ResponseEnd::Complete => NormalEnd::Complete,
         ResponseEnd::LimitReached => NormalEnd::LimitReached,
