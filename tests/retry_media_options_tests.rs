@@ -1260,7 +1260,8 @@ async fn multimodal_image_ref_encodes_native_input_image_data_uri_over_live_http
 }
 
 #[tokio::test]
-async fn multimodal_image_ref_fails_closed_on_invalid_mime_oversized_corrupt_or_missing_resolver() {
+async fn multimodal_image_ref_degrades_unresolvable_images_to_placeholder_and_fails_closed_on_digest_mismatch()
+ {
     struct TooLargeResolver;
 
     impl ImagePayloadResolver for TooLargeResolver {
@@ -1310,11 +1311,13 @@ async fn multimodal_image_ref_fails_closed_on_invalid_mime_oversized_corrupt_or_
         json!({ "type": "input_text", "text": "[image_ref: image/png blob:img-ok]" })
     );
 
-    // 2. Disallowed MIME types fail closed when an image resolver is configured.
+    // 2. Disallowed MIME types (e.g. SVG, application/octet-stream from imports) degrade to text
+    //    placeholders so historical/imported images never wedge the session.
     let mut mime_resolver = InMemoryImagePayloadResolver::new();
     mime_resolver.insert(ok_ref.clone(), b"raw-bytes".to_vec());
     for bad_mime in [
         "image/svg+xml",
+        "application/octet-stream",
         "image/jpg",
         "text/html",
         "image/png\r\nX-Injected: 1",
@@ -1326,64 +1329,58 @@ async fn multimodal_image_ref_fails_closed_on_invalid_mime_oversized_corrupt_or_
                 media_type: bad_mime.to_owned(),
             }],
         )]);
-        let err = encode_azure_responses_request_with_options(
+        let encoded = encode_azure_responses_request_with_options(
             &cfg,
             &bad_plan,
             &EncodeOptions::new(1_700_800_000_000).with_image_resolver(&mime_resolver),
         )
-        .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                AzureError::ImageEncode(ImageEncodeError::UnsupportedMediaType { .. })
-            ),
-            "expected UnsupportedMediaType for {bad_mime:?}, got {err:?}"
+        .expect("unsupported MIME must degrade to placeholder text");
+        assert_eq!(
+            encoded.body["input"][0]["content"][0],
+            json!({ "type": "input_text", "text": format!("[image_ref: {bad_mime} {ok_ref}]") })
         );
-        assert!(matches!(SdkError::from(err), SdkError::InvalidArgument(_)));
     }
 
-    // 3. Oversized image payload (> 20 MiB) rejected via both resolver TooLarge and buffer check.
+    // 3. Oversized image payload (> 20 MiB) degrades to text placeholder via both resolver TooLarge
+    //    and in-memory buffer check without wedging the session.
     let too_large_resolver = TooLargeResolver;
-    let err_large = encode_azure_responses_request_with_options(
+    let large_encoded = encode_azure_responses_request_with_options(
         &cfg,
         &img_plan,
         &EncodeOptions::new(1_700_800_000_000).with_image_resolver(&too_large_resolver),
     )
-    .unwrap_err();
-    assert!(matches!(
-        err_large,
-        AzureError::ImageEncode(ImageEncodeError::PayloadTooLarge {
-            byte_len,
-            max_bytes: MAX_INLINE_IMAGE_BYTES,
-        }) if byte_len == MAX_INLINE_IMAGE_BYTES + 1
-    ));
+    .expect("oversized image must degrade to placeholder text");
+    assert_eq!(
+        large_encoded.body["input"][0]["content"][0],
+        json!({ "type": "input_text", "text": format!("[image_ref: image/png {ok_ref}]") })
+    );
 
     let mut mem_oversized = InMemoryImagePayloadResolver::new();
     mem_oversized.insert(ok_ref.clone(), vec![0u8; MAX_INLINE_IMAGE_BYTES + 1]);
-    let err_mem_large = encode_azure_responses_request_with_options(
+    let mem_large_encoded = encode_azure_responses_request_with_options(
         &cfg,
         &img_plan,
         &EncodeOptions::new(1_700_800_000_000).with_image_resolver(&mem_oversized),
     )
-    .unwrap_err();
-    assert!(matches!(
-        err_mem_large,
-        AzureError::ImageEncode(ImageEncodeError::PayloadTooLarge { .. })
-    ));
+    .expect("in-memory oversized image must degrade to placeholder text");
+    assert_eq!(
+        mem_large_encoded.body["input"][0]["content"][0],
+        json!({ "type": "input_text", "text": format!("[image_ref: image/png {ok_ref}]") })
+    );
 
-    // 4. Empty payload rejected fail-closed.
+    // 4. Empty payload degrades to text placeholder.
     let mut mem_empty = InMemoryImagePayloadResolver::new();
-    mem_empty.insert(ok_ref, Vec::new());
-    let err_empty = encode_azure_responses_request_with_options(
+    mem_empty.insert(ok_ref.clone(), Vec::new());
+    let empty_encoded = encode_azure_responses_request_with_options(
         &cfg,
         &img_plan,
         &EncodeOptions::new(1_700_800_000_000).with_image_resolver(&mem_empty),
     )
-    .unwrap_err();
-    assert!(matches!(
-        err_empty,
-        AzureError::ImageEncode(ImageEncodeError::EmptyPayload { .. })
-    ));
+    .expect("empty image must degrade to placeholder text");
+    assert_eq!(
+        empty_encoded.body["input"][0]["content"][0],
+        json!({ "type": "input_text", "text": format!("[image_ref: image/png {ok_ref}]") })
+    );
 
     // 5. SHA-256 content digest mismatch rejected fail-closed.
     let expected_digest = ContentDigest::sha256_of(b"authentic-png");

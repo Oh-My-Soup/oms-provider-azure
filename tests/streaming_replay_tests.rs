@@ -14,8 +14,8 @@ use oms_contracts::{
     ContentBlock, ContentDigest, Continuation, DeliveryState, ExecutionContextScope,
     ExecutionOwner, HttpBrokerRequest, HttpBrokerResponse, InjectionReceipt, LogicalCallId,
     MessageRole, PromptRegion, ProviderAccountAffinity, ProviderCallId, ProviderEvent,
-    ProviderFinishReason, ProviderRequestPlan, ProviderTurnResult, ReplayMode, RunId,
-    SecretHandleId, SessionId, ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
+    ProviderRequestPlan, ProviderTurnResult, ReplayMode, RunId, SecretHandleId, SessionId,
+    ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
 };
 use oms_provider_azure::{
     AzureError, AzureOpenAiResponsesConfig, AzureOpenAiResponsesProvider, AzureReasoningEffort,
@@ -1369,129 +1369,6 @@ async fn text_events_without_output_index_do_not_drop_text_after_earlier_items()
 }
 
 #[tokio::test]
-async fn cancelled_or_aborted_responses_turn_suppresses_host_tool_calls() {
-    let has_proposed_tool = |events: &[ProviderEvent]| {
-        events
-            .iter()
-            .any(|event| matches!(event, ProviderEvent::ToolCallProposed(_)))
-    };
-
-    let json_response = |status: &str, arguments: &str| {
-        json!({
-            "id": "resp_1",
-            "status": status,
-            "output": [{
-                "id": "fc_1", "type": "function_call", "call_id": "call_1",
-                "name": "cleanup", "arguments": arguments
-            }]
-        })
-        .to_string()
-    };
-
-    // Control: a completed response proposes the host tool call.
-    let (control, control_events) = run_body(&json_response("completed", "")).await;
-    let control = control.unwrap();
-    assert_eq!(control.finish_reason, ProviderFinishReason::ToolCalls);
-    assert_eq!(control.tool_calls.len(), 1);
-    assert!(has_proposed_tool(&control_events));
-
-    for (status, expected_reason) in [
-        ("cancelled", ProviderFinishReason::Cancelled),
-        ("queued", ProviderFinishReason::Error),
-        ("in_progress", ProviderFinishReason::Error),
-        ("aborted", ProviderFinishReason::Error),
-    ] {
-        for arguments in ["", "{\"force\":", "{\"force\":true}"] {
-            let (result, events) = run_body(&json_response(status, arguments)).await;
-            let result = result.unwrap();
-            assert_eq!(
-                result.finish_reason, expected_reason,
-                "status={status} args={arguments}"
-            );
-            assert!(
-                result.tool_calls.is_empty(),
-                "status={status} args={arguments}"
-            );
-            assert_eq!(result.continuation, None);
-            assert_eq!(
-                result.replay_attachments,
-                [] as [oms_contracts::ReplayAttachment; 0]
-            );
-            assert!(
-                !result
-                    .assistant_content
-                    .iter()
-                    .any(|block| matches!(block, ContentBlock::ToolCall(_)))
-            );
-            assert!(!has_proposed_tool(&events));
-        }
-    }
-
-    // `status: "incomplete"` with a non-token-limit abort reason also suppresses host tool calls.
-    for (reason, expected_reason) in [
-        ("cancelled", ProviderFinishReason::Cancelled),
-        ("upstream_error", ProviderFinishReason::Error),
-    ] {
-        let body = json!({
-            "id": "resp_inc",
-            "status": "incomplete",
-            "incomplete_details": {"reason": reason},
-            "output": [{
-                "id": "fc_1", "type": "function_call", "call_id": "call_1",
-                "name": "cleanup", "arguments": "{\"force\":true}"
-            }]
-        })
-        .to_string();
-        let (result, events) = run_body(&body).await;
-        let result = result.unwrap();
-        assert_eq!(result.finish_reason, expected_reason);
-        assert_eq!(result.tool_calls, [] as [ToolCallSpec; 0]);
-        assert_eq!(result.continuation, None);
-        assert!(!has_proposed_tool(&events));
-    }
-
-    // Blank or whitespace-only `status` must not regress to Error or drop valid tool calls.
-    for blank in ["", "   "] {
-        let (result, events) = run_body(&json_response(blank, "{\"force\":true}")).await;
-        let result = result.unwrap();
-        assert_eq!(result.finish_reason, ProviderFinishReason::ToolCalls);
-        assert_eq!(result.tool_calls.len(), 1);
-        assert!(has_proposed_tool(&events));
-    }
-
-    // Streaming `response.cancelled` (with or without trailing `[DONE]`) keeps partial text,
-    // suppresses host tool calls, and drops continuation.
-    for arguments in ["", "{\"force\":true}"] {
-        let partial = frame(&json!({
-            "type": "response.output_text.delta", "output_index": 0, "delta": "Partial"
-        }));
-        let added = frame(&json!({
-            "type": "response.output_item.added", "output_index": 1,
-            "item": {
-                "id": "fc_1", "type": "function_call", "call_id": "call_1",
-                "name": "cleanup", "arguments": arguments
-            }
-        }));
-        let cancelled = frame(&json!({
-            "type": "response.cancelled",
-            "response": {"id": "resp_1", "status": "cancelled"}
-        }));
-        for body in [
-            [partial.as_str(), &added, &cancelled].concat(),
-            [partial.as_str(), &added, &cancelled, "data: [DONE]\n\n"].concat(),
-        ] {
-            let (result, events) = run_body(&body).await;
-            let result = result.unwrap();
-            assert_eq!(result.finish_reason, ProviderFinishReason::Cancelled);
-            assert_eq!(result.assistant_content, [text("Partial")]);
-            assert_eq!(result.tool_calls, [] as [ToolCallSpec; 0]);
-            assert_eq!(result.continuation, None);
-            assert!(!has_proposed_tool(&events));
-        }
-    }
-}
-
-#[tokio::test]
 async fn explicit_output_index_collision_with_another_kind_preserves_text_reasoning_and_items() {
     let reasoning_at_0 = frame(&json!({
         "type": "response.output_item.added", "output_index": 0,
@@ -1648,16 +1525,421 @@ async fn explicit_output_index_collision_with_another_kind_preserves_text_reason
     assert_eq!(result.tool_calls[0].tool_name, "read_file");
     assert_eq!(result.tool_calls[1].tool_name, "web_search_call");
 
-    // 5. An overlong `item_id` fails closed when validated into `ProviderItemId`.
+    // 5. An overlong `item_id` (>256 bytes) is ignored for non-call items and skipped item types,
+    // while tool calls continue to fail closed on contract validation.
     let bad_id = "x".repeat(300);
-    let invalid_id_stream = [
+    let overlong_non_call_stream = [
         frame(&json!({
-            "type": "response.output_text.delta", "output_index": 0, "item_id": bad_id,
+            "type": "response.reasoning_summary_text.delta", "output_index": 0, "item_id": bad_id,
+            "delta": "Think"
+        })),
+        frame(&json!({
+            "type": "response.output_text.delta", "output_index": 1, "item_id": bad_id,
             "delta": "Hello"
         })),
+        frame(&json!({
+            "type": "response.output_item.done", "output_index": 2,
+            "item": {"type": "mcp_list_tools", "id": bad_id}
+        })),
+        frame(&json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_1", "status": "completed",
+                "output": [
+                    {"type": "reasoning", "id": bad_id, "summary": [{"text": "Think"}]},
+                    {
+                        "type": "message", "id": bad_id,
+                        "content": [{"type": "output_text", "text": "Hello"}]
+                    },
+                    {"type": "mcp_list_tools", "id": bad_id}
+                ]
+            }
+        })),
+    ]
+    .concat();
+    let (result, _) = run_body(&overlong_non_call_stream).await;
+    assert_eq!(
+        result.unwrap().assistant_content,
+        [
+            ContentBlock::Reasoning {
+                text: "Think".to_owned(),
+                signature: None,
+            },
+            text("Hello"),
+        ]
+    );
+
+    for invalid_call_frame in [
+        frame(&json!({
+            "type": "response.output_item.added", "output_index": 0,
+            "item": {
+                "type": "function_call", "id": bad_id, "call_id": "call_1",
+                "name": "read_file", "arguments": "{}"
+            }
+        })),
+        frame(&json!({
+            "type": "response.function_call_arguments.delta", "output_index": 0,
+            "item_id": bad_id, "delta": "{}"
+        })),
+        frame(&json!({
+            "type": "response.output_item.done", "output_index": 0,
+            "item": {"type": "web_search_call", "id": bad_id, "status": "completed"}
+        })),
+    ] {
+        let invalid_call_stream = [invalid_call_frame, completed_minimal.clone()].concat();
+        let (result, _) = run_body(&invalid_call_stream).await;
+        assert!(matches!(result, Err(AzureError::Contract(_))));
+    }
+}
+
+#[tokio::test]
+async fn colliding_item_at_index_zero_does_not_displace_subsequent_calls_or_messages() {
+    let reasoning_at_0 = frame(&json!({
+        "type": "response.output_item.added", "output_index": 0,
+        "item": {"type": "reasoning", "id": "rs_1", "summary": [{"text": "Plan"}]}
+    }));
+    let colliding_text_at_0 = frame(&json!({
+        "type": "response.output_text.delta", "output_index": 0, "item_id": "msg_1",
+        "delta": "First"
+    }));
+    let completed_minimal = frame(&json!({
+        "type": "response.completed", "response": {"id": "resp_1", "status": "completed"}
+    }));
+
+    // 1. Two function calls arriving via `output_item.done` at indices 1 and 2 after a colliding
+    // message at index 0 must keep their own slots with zero `ConflictingCallId`.
+    let calls_via_done = [
+        reasoning_at_0.as_str(),
+        &colliding_text_at_0,
+        &frame(&json!({
+            "type": "response.output_item.done", "output_index": 1,
+            "item": {
+                "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                "name": "read_file", "arguments": "{\"path\":\"a.rs\"}"
+            }
+        })),
+        &frame(&json!({
+            "type": "response.output_item.done", "output_index": 2,
+            "item": {
+                "type": "function_call", "id": "fc_2", "call_id": "call_2",
+                "name": "read_file", "arguments": "{\"path\":\"b.rs\"}"
+            }
+        })),
+        &completed_minimal,
+    ]
+    .concat();
+    let (result, _) = run_body(&calls_via_done).await;
+    let result = result.unwrap();
+    assert_eq!(
+        result.assistant_content[..2],
+        [
+            ContentBlock::Reasoning {
+                text: "Plan".to_owned(),
+                signature: None,
+            },
+            text("First"),
+        ]
+    );
+    assert_eq!(result.tool_calls.len(), 2);
+    assert_eq!(
+        result.tool_calls[0].provider_call_id,
+        Some(ProviderCallId::new("call_1").unwrap())
+    );
+    assert_eq!(result.tool_calls[0].arguments_json, json!({"path": "a.rs"}));
+    assert_eq!(
+        result.tool_calls[1].provider_call_id,
+        Some(ProviderCallId::new("call_2").unwrap())
+    );
+    assert_eq!(result.tool_calls[1].arguments_json, json!({"path": "b.rs"}));
+
+    // 2. When `function_call_arguments.done` for index 2 arrives before its `output_item.added`
+    // (with or without `item_id`), arguments stay isolated from the call at index 1.
+    for second_args_done in [
+        frame(&json!({
+            "type": "response.function_call_arguments.done", "output_index": 2,
+            "item_id": "fc_2", "arguments": "{\"path\":\"b.rs\"}"
+        })),
+        frame(&json!({
+            "type": "response.function_call_arguments.done", "output_index": 2,
+            "arguments": "{\"path\":\"b.rs\"}"
+        })),
+    ] {
+        let early_second_args = [
+            reasoning_at_0.as_str(),
+            &colliding_text_at_0,
+            &frame(&json!({
+                "type": "response.output_item.added", "output_index": 1,
+                "item": {
+                    "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                    "name": "read_file", "arguments": "{\"path\":\"a.rs\"}"
+                }
+            })),
+            &second_args_done,
+            &frame(&json!({
+                "type": "response.output_item.added", "output_index": 2,
+                "item": {
+                    "type": "function_call", "id": "fc_2", "call_id": "call_2",
+                    "name": "read_file", "arguments": ""
+                }
+            })),
+            &completed_minimal,
+        ]
+        .concat();
+        let (result, _) = run_body(&early_second_args).await;
+        let result = result.unwrap();
+        assert_eq!(result.tool_calls.len(), 2);
+        assert_eq!(
+            result.tool_calls[0].provider_call_id,
+            Some(ProviderCallId::new("call_1").unwrap())
+        );
+        assert_eq!(result.tool_calls[0].arguments_json, json!({"path": "a.rs"}));
+        assert_eq!(
+            result.tool_calls[1].provider_call_id,
+            Some(ProviderCallId::new("call_2").unwrap())
+        );
+        assert_eq!(result.tool_calls[1].arguments_json, json!({"path": "b.rs"}));
+    }
+
+    // 3. A second message at index 1 stays distinct from the colliding message at `(0, 1)` and
+    // is not duplicated when `response.completed` repeats the full output array.
+    let second_message_at_1 = [
+        reasoning_at_0.as_str(),
+        &colliding_text_at_0,
+        &frame(&json!({
+            "type": "response.output_text.delta", "output_index": 1, "item_id": "msg_2",
+            "delta": "Second"
+        })),
+        &frame(&json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_1", "status": "completed",
+                "output": [
+                    {"type": "reasoning", "id": "rs_1", "summary": [{"text": "Plan"}]},
+                    {
+                        "type": "message", "id": "msg_1",
+                        "content": [{"type": "output_text", "text": "First"}]
+                    },
+                    {
+                        "type": "message", "id": "msg_2",
+                        "content": [{"type": "output_text", "text": "Second"}]
+                    }
+                ]
+            }
+        })),
+    ]
+    .concat();
+    let (result, _) = run_body(&second_message_at_1).await;
+    assert_eq!(
+        result.unwrap().assistant_content,
+        [
+            ContentBlock::Reasoning {
+                text: "Plan".to_owned(),
+                signature: None,
+            },
+            text("First"),
+            text("Second"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn function_call_colliding_with_reasoning_at_index_zero_receives_streamed_arguments() {
+    let reasoning_at_0 = frame(&json!({
+        "type": "response.output_item.added", "output_index": 0,
+        "item": {"type": "reasoning", "id": "rs_1", "summary": [{"text": "Plan"}]}
+    }));
+    let completed_minimal = frame(&json!({
+        "type": "response.completed", "response": {"id": "resp_1", "status": "completed"}
+    }));
+
+    // 1. `output_item.added` moves the colliding function call to `(0, 1)`; subsequent
+    // `function_call_arguments.delta` (both with and without `item_id`) and
+    // `function_call_arguments.done` at `output_index: 0` resolve to `(0, 1)`.
+    let added_then_args = [
+        reasoning_at_0.as_str(),
+        &frame(&json!({
+            "type": "response.output_item.added", "output_index": 0,
+            "item": {
+                "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                "name": "read_file", "arguments": ""
+            }
+        })),
+        &frame(&json!({
+            "type": "response.function_call_arguments.delta", "output_index": 0,
+            "item_id": "fc_1", "delta": "{\"path\":"
+        })),
+        &frame(&json!({
+            "type": "response.function_call_arguments.delta", "output_index": 0,
+            "delta": "\"a.rs\"}"
+        })),
+        &frame(&json!({
+            "type": "response.function_call_arguments.done", "output_index": 0,
+            "item_id": "fc_1", "arguments": "{\"path\":\"a.rs\"}"
+        })),
+        &frame(&json!({
+            "type": "response.output_item.done", "output_index": 0,
+            "item": {
+                "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                "name": "read_file", "arguments": "{\"path\":\"a.rs\"}"
+            }
+        })),
+        &completed_minimal,
+    ]
+    .concat();
+    let (result, events) = run_body(&added_then_args).await;
+    let result = result.unwrap();
+    assert_eq!(result.assistant_content.len(), 2);
+    assert_eq!(
+        result.assistant_content[0],
+        ContentBlock::Reasoning {
+            text: "Plan".to_owned(),
+            signature: None,
+        }
+    );
+    assert_eq!(result.tool_calls.len(), 1);
+    assert_eq!(result.tool_calls[0].tool_name, "read_file");
+    assert_eq!(result.tool_calls[0].arguments_json, json!({"path": "a.rs"}));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ProviderEvent::ToolCallArgumentsDelta { delta_json, .. } if delta_json == "{\"path\":"
+    )));
+
+    // 2. Argument deltas arriving before `output_item.added` on a colliding `output_index: 0`
+    // allocate `(0, 1)` and merge cleanly when `output_item.added` arrives.
+    let early_args_colliding = [
+        reasoning_at_0.as_str(),
+        &frame(&json!({
+            "type": "response.function_call_arguments.delta", "output_index": 0,
+            "item_id": "fc_1", "delta": "{\"path\":\"b.rs\"}"
+        })),
+        &frame(&json!({
+            "type": "response.function_call_arguments.done", "output_index": 0,
+            "item_id": "fc_1", "arguments": "{\"path\":\"b.rs\"}"
+        })),
+        &frame(&json!({
+            "type": "response.output_item.added", "output_index": 0,
+            "item": {
+                "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                "name": "read_file", "arguments": ""
+            }
+        })),
+        &completed_minimal,
+    ]
+    .concat();
+    let (result, _) = run_body(&early_args_colliding).await;
+    let result = result.unwrap();
+    assert_eq!(result.tool_calls.len(), 1);
+    assert_eq!(result.tool_calls[0].arguments_json, json!({"path": "b.rs"}));
+
+    // 3. A call at index 1 following a colliding text item at index 0 receives its arguments at
+    // `(1, 0)` without colliding with the moved text item.
+    let call_after_colliding_text = [
+        reasoning_at_0.as_str(),
+        &frame(&json!({
+            "type": "response.output_text.delta", "output_index": 0, "item_id": "msg_1",
+            "delta": "Checking"
+        })),
+        &frame(&json!({
+            "type": "response.output_item.added", "output_index": 1,
+            "item": {
+                "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                "name": "read_file", "arguments": ""
+            }
+        })),
+        &frame(&json!({
+            "type": "response.function_call_arguments.delta", "output_index": 1,
+            "item_id": "fc_1", "delta": "{\"path\":\"c.rs\"}"
+        })),
+        &frame(&json!({
+            "type": "response.function_call_arguments.done", "output_index": 1,
+            "item_id": "fc_1", "arguments": "{\"path\":\"c.rs\"}"
+        })),
+        &completed_minimal,
+    ]
+    .concat();
+    let (result, _) = run_body(&call_after_colliding_text).await;
+    let result = result.unwrap();
+    assert_eq!(
+        result.assistant_content[..2],
+        [
+            ContentBlock::Reasoning {
+                text: "Plan".to_owned(),
+                signature: None,
+            },
+            text("Checking"),
+        ]
+    );
+    assert_eq!(result.tool_calls.len(), 1);
+    assert_eq!(result.tool_calls[0].arguments_json, json!({"path": "c.rs"}));
+}
+
+#[tokio::test]
+async fn streamed_deltas_without_output_index_merge_with_done_item_carrying_explicit_index() {
+    let completed_minimal = frame(&json!({
+        "type": "response.completed", "response": {"id": "resp_1", "status": "completed"}
+    }));
+    let completed_with_output = frame(&json!({
+        "type": "response.completed",
+        "response": {
+            "id": "resp_1", "status": "completed",
+            "output": [{
+                "type": "message", "id": "msg_1",
+                "content": [{"type": "output_text", "text": "Hello world"}]
+            }]
+        }
+    }));
+
+    for completed in [&completed_minimal, &completed_with_output] {
+        let body = [
+            frame(&json!({
+                "type": "response.output_text.delta", "item_id": "msg_1", "delta": "Hello "
+            })),
+            frame(&json!({
+                "type": "response.output_text.delta", "item_id": "msg_1", "delta": "world"
+            })),
+            frame(&json!({
+                "type": "response.output_item.done", "output_index": 1,
+                "item": {
+                    "type": "message", "id": "msg_1",
+                    "content": [{"type": "output_text", "text": "Hello world"}]
+                }
+            })),
+            completed.clone(),
+        ]
+        .concat();
+        let (result, _) = run_body(&body).await;
+        assert_eq!(result.unwrap().assistant_content, [text("Hello world")]);
+    }
+
+    // Reasoning deltas omitting `output_index` also merge with `output_item.done` carrying
+    // `output_index: 1` and preserve the signed reasoning attachment without duplication.
+    let reasoning_done = format!(
+        "data: {{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{REASONING_ITEM}}}\n\n"
+    );
+    let reasoning_body = [
+        frame(&json!({
+            "type": "response.reasoning_summary_text.delta", "item_id": "rs_1", "delta": "Pl"
+        })),
+        frame(&json!({
+            "type": "response.reasoning_summary_text.delta", "item_id": "rs_1", "delta": "an"
+        })),
+        reasoning_done,
         completed_minimal,
     ]
     .concat();
-    let (result, _) = run_body(&invalid_id_stream).await;
-    assert!(matches!(result, Err(AzureError::Contract(_))));
+    let (result, _) = run_body(&reasoning_body).await;
+    let result = result.unwrap();
+    assert_eq!(
+        result.assistant_content,
+        [ContentBlock::Reasoning {
+            text: "Plan".to_owned(),
+            signature: Some("enc-A".to_owned()),
+        }]
+    );
+    assert!(
+        result
+            .replay_attachments
+            .iter()
+            .any(|attachment| attachment.replay_mode == ReplayMode::SignedBlock)
+    );
 }

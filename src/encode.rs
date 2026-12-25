@@ -639,8 +639,16 @@ fn encode_image_ref(
     };
     match resolve_and_encode_image_ref(blob_ref, media_type, resolver, media_ctx.detail) {
         Ok(encoded) => Ok(encoded.to_openai_responses_input_image_block()),
-        Err(ImageEncodeError::MissingPayload { .. }) => Ok(placeholder()),
-        Err(error) => Err(AzureError::ImageEncode(error)),
+        Err(ImageEncodeError::DigestMismatch(mismatch)) => Err(AzureError::ImageEncode(
+            ImageEncodeError::DigestMismatch(mismatch),
+        )),
+        Err(
+            ImageEncodeError::MissingPayload { .. }
+            | ImageEncodeError::EmptyPayload { .. }
+            | ImageEncodeError::PayloadTooLarge { .. }
+            | ImageEncodeError::UnsupportedMediaType { .. }
+            | ImageEncodeError::NotContentAddressed { .. },
+        ) => Ok(placeholder()),
     }
 }
 
