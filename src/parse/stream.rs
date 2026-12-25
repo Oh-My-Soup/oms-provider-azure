@@ -7,7 +7,10 @@ use tokio::sync::mpsc;
 
 use super::{
     ParseContext,
-    accumulator::{OutputItemState, StreamAccumulator, StreamedTextKind, parse_item_id},
+    accumulator::{
+        OutputItemKind, OutputItemState, OutputSlotKey, StreamAccumulator, StreamedTextKind,
+        item_kind, parse_call_item_id, parse_item_id_for_kind, parse_non_call_item_id,
+    },
     finish::finalize_turn,
     gate::{
         EventSink, GatedTurnError, GatedTurnOutput, PreDeltaEventGate, ensure_acknowledged,
@@ -15,7 +18,7 @@ use super::{
     },
     output_items::{
         ResponseObjectInput, extract_message_refusal, ingest_output_item, ingest_response_object,
-        reasoning_item, response_is_terminal_isolated_or_failed,
+        response_is_terminal_isolated_or_failed,
     },
     stream_guards::{ActiveStreamGuards, AzureStreamGuards},
 };
@@ -347,14 +350,14 @@ fn parse_output_index(payload: &Value) -> Result<Option<usize>, AzureError> {
 }
 
 async fn apply_healed_chunk(
-    output_index: usize,
+    key: OutputSlotKey,
     item_id: Option<&ProviderItemId>,
     chunk: StreamHealChunk,
     acc: &mut StreamAccumulator,
     sink: &mut EventSink<'_, '_>,
 ) -> Result<(), AzureError> {
     if !chunk.thinking_delta.is_empty() {
-        acc.push_healed_reasoning(output_index, &chunk.thinking_delta);
+        acc.push_healed_reasoning(key, &chunk.thinking_delta);
         send_event(
             sink,
             ProviderEvent::ReasoningDelta {
@@ -364,8 +367,8 @@ async fn apply_healed_chunk(
         .await?;
     }
     if chunk.text_delta.is_empty() {
-        let _ = acc.push_healed_text_delta(output_index, item_id, "");
-    } else if acc.push_healed_text_delta(output_index, item_id, &chunk.text_delta) {
+        let _ = acc.push_healed_text_delta(key, item_id, "");
+    } else if acc.push_healed_text_delta(key, item_id, &chunk.text_delta) {
         send_event(
             sink,
             ProviderEvent::TextDelta {
@@ -428,26 +431,28 @@ async fn process_sse_frame(
             }
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             let output_index = parse_output_index(&payload)?;
-            let item_id = parse_item_id(payload.get("item_id").and_then(Value::as_str))?;
+            let item_id = parse_non_call_item_id(payload.get("item_id").and_then(Value::as_str));
             if guards.has_healer() {
                 if !delta.is_empty() || output_index.is_some() || item_id.is_some() {
-                    let idx = acc.resolve_stream_index(
-                        StreamedTextKind::Text,
-                        output_index,
-                        item_id.as_ref(),
-                    )?;
+                    let key =
+                        acc.resolve_item_key(OutputItemKind::Text, output_index, item_id.as_ref())?;
                     if delta.is_empty() {
-                        let _ = acc.push_healed_text_delta(idx, item_id.as_ref(), "");
+                        let _ = acc.push_healed_text_delta(key, item_id.as_ref(), "");
                     } else {
-                        let (switched_tail, chunk) = guards.on_text_delta(idx, delta)?;
-                        if let Some((prev_idx, tail)) = switched_tail {
-                            apply_healed_chunk(prev_idx, None, tail, acc, sink).await?;
+                        let (switched_tail, chunk) = guards.on_text_delta(key, delta)?;
+                        if let Some((prev_key, tail)) = switched_tail {
+                            apply_healed_chunk(prev_key, None, tail, acc, sink).await?;
                         }
-                        apply_healed_chunk(idx, item_id.as_ref(), chunk, acc, sink).await?;
+                        apply_healed_chunk(key, item_id.as_ref(), chunk, acc, sink).await?;
                     }
                 }
             } else {
-                acc.push_text_delta(output_index, item_id.as_ref(), delta)?;
+                acc.push_streamed_delta(
+                    StreamedTextKind::Text,
+                    output_index,
+                    item_id.as_ref(),
+                    delta,
+                )?;
                 if !delta.is_empty() {
                     send_event(
                         sink,
@@ -466,18 +471,15 @@ async fn process_sse_frame(
                 return Ok(false);
             }
             let output_index = parse_output_index(&payload)?;
-            let item_id = parse_item_id(payload.get("item_id").and_then(Value::as_str))?;
+            let item_id = parse_non_call_item_id(payload.get("item_id").and_then(Value::as_str));
             if guards.has_healer() {
-                let idx = acc.resolve_stream_index(
-                    StreamedTextKind::Text,
-                    output_index,
-                    item_id.as_ref(),
-                )?;
-                if guards.was_text_item_healed(idx) {
-                    if let Some(tail) = guards.flush_healer_for_item(idx)? {
-                        apply_healed_chunk(idx, item_id.as_ref(), tail, acc, sink).await?;
+                let key =
+                    acc.resolve_item_key(OutputItemKind::Text, output_index, item_id.as_ref())?;
+                if guards.was_text_item_healed(key) {
+                    if let Some(tail) = guards.flush_healer_for_item(key)? {
+                        apply_healed_chunk(key, item_id.as_ref(), tail, acc, sink).await?;
                     } else {
-                        acc.record_item_id(item_id.as_ref(), idx);
+                        acc.record_item_id(item_id.as_ref(), key);
                     }
                 } else if let Some(full_text) = payload.get("text").and_then(Value::as_str) {
                     if full_text.is_empty() {
@@ -487,26 +489,31 @@ async fn process_sse_frame(
                             item_id.as_ref(),
                         );
                     } else {
-                        let needs_text = match acc.items.get(&idx) {
+                        let needs_text = match acc.items.get(&key) {
                             None => true,
                             Some(OutputItemState::Text { text, .. }) => text.is_empty(),
                             Some(_) => false,
                         };
                         if needs_text {
-                            let healed = guards.heal_complete_text(idx, full_text)?;
-                            acc.push_healed_reasoning(idx, &healed.thinking_delta);
+                            let healed = guards.heal_complete_text(key, full_text)?;
+                            acc.push_healed_reasoning(key, &healed.thinking_delta);
                             let _ = acc.push_healed_text_delta(
-                                idx,
+                                key,
                                 item_id.as_ref(),
                                 &healed.text_delta,
                             );
                         } else {
-                            acc.record_item_id(item_id.as_ref(), idx);
+                            acc.record_item_id(item_id.as_ref(), key);
                         }
                     }
                 }
             } else if let Some(full_text) = payload.get("text").and_then(Value::as_str) {
-                acc.finish_text(output_index, item_id.as_ref(), full_text)?;
+                acc.finish_streamed_text(
+                    StreamedTextKind::Text,
+                    output_index,
+                    item_id.as_ref(),
+                    full_text,
+                )?;
             }
         }
 
@@ -518,14 +525,20 @@ async fn process_sse_frame(
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             if !delta.is_empty() {
                 let output_index = parse_output_index(&payload)?;
-                let item_id = parse_item_id(payload.get("item_id").and_then(Value::as_str))?;
-                let idx = acc.resolve_stream_index(
-                    StreamedTextKind::Reasoning,
+                let item_id =
+                    parse_non_call_item_id(payload.get("item_id").and_then(Value::as_str));
+                let key = acc.resolve_item_key(
+                    OutputItemKind::Reasoning,
                     output_index,
                     item_id.as_ref(),
                 )?;
-                acc.push_reasoning_delta(output_index, item_id.as_ref(), delta)?;
-                guards.on_native_reasoning_delta(idx, delta)?;
+                acc.push_streamed_delta(
+                    StreamedTextKind::Reasoning,
+                    output_index,
+                    item_id.as_ref(),
+                    delta,
+                )?;
+                guards.on_native_reasoning_delta(key, delta)?;
                 send_event(
                     sink,
                     ProviderEvent::ReasoningDelta {
@@ -543,15 +556,21 @@ async fn process_sse_frame(
             }
             if let Some(full_text) = payload.get("text").and_then(Value::as_str) {
                 let output_index = parse_output_index(&payload)?;
-                let item_id = parse_item_id(payload.get("item_id").and_then(Value::as_str))?;
-                let idx = acc.resolve_stream_index(
-                    StreamedTextKind::Reasoning,
+                let item_id =
+                    parse_non_call_item_id(payload.get("item_id").and_then(Value::as_str));
+                let key = acc.resolve_item_key(
+                    OutputItemKind::Reasoning,
                     output_index,
                     item_id.as_ref(),
                 )?;
-                acc.finish_reasoning(output_index, item_id.as_ref(), full_text)?;
-                if !full_text.is_empty() && !guards.was_reasoning_item_streamed(idx) {
-                    guards.on_native_reasoning_delta(idx, full_text)?;
+                acc.finish_streamed_text(
+                    StreamedTextKind::Reasoning,
+                    output_index,
+                    item_id.as_ref(),
+                    full_text,
+                )?;
+                if !full_text.is_empty() && !guards.was_reasoning_item_streamed(key) {
+                    guards.on_native_reasoning_delta(key, full_text)?;
                 }
             }
         }
@@ -597,10 +616,24 @@ async fn process_sse_frame(
                 if acc.is_isolated_or_aborted() {
                     return Ok(false);
                 }
-                let item_id = parse_item_id(item.get("id").and_then(Value::as_str))?;
-                let output_index =
-                    acc.resolve_index(parse_output_index(&payload)?, item_id.as_ref())?;
-                ingest_output_item(acc, output_index, item_id.as_ref(), item, id_alloc, false)?;
+                if let Some(kind) = item_kind(item) {
+                    let item_id =
+                        parse_item_id_for_kind(item.get("id").and_then(Value::as_str), kind)?;
+                    let target_key = acc.resolve_item_key(
+                        kind,
+                        parse_output_index(&payload)?,
+                        item_id.as_ref(),
+                    )?;
+                    ingest_output_item(
+                        acc,
+                        target_key,
+                        kind,
+                        item_id.as_ref(),
+                        item,
+                        id_alloc,
+                        false,
+                    )?;
+                }
             }
         }
 
@@ -611,7 +644,7 @@ async fn process_sse_frame(
             }
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             let output_index = parse_output_index(&payload)?;
-            let item_id = parse_item_id(payload.get("item_id").and_then(Value::as_str))?;
+            let item_id = parse_call_item_id(payload.get("item_id").and_then(Value::as_str))?;
 
             let call = acc.pending_call(output_index, item_id.as_ref(), id_alloc)?;
             call.arguments_buf.push_str(delta);
@@ -634,7 +667,7 @@ async fn process_sse_frame(
                 return Ok(false);
             }
             let output_index = parse_output_index(&payload)?;
-            let item_id = parse_item_id(payload.get("item_id").and_then(Value::as_str))?;
+            let item_id = parse_call_item_id(payload.get("item_id").and_then(Value::as_str))?;
             let done_args = payload
                 .get("arguments")
                 .and_then(Value::as_str)
@@ -683,41 +716,40 @@ async fn process_sse_frame(
                     return Ok(false);
                 }
 
-                let item_id = parse_item_id(item.get("id").and_then(Value::as_str))?;
-                let item_type = item.get("type").and_then(Value::as_str);
-                let explicit_index = parse_output_index(&payload)?;
-                let output_index = match item_type {
-                    Some("message") => acc.resolve_stream_index(
-                        StreamedTextKind::Text,
-                        explicit_index,
+                if let Some(kind) = item_kind(item) {
+                    let item_id =
+                        parse_item_id_for_kind(item.get("id").and_then(Value::as_str), kind)?;
+                    let target_key = acc.resolve_item_key(
+                        kind,
+                        parse_output_index(&payload)?,
                         item_id.as_ref(),
-                    )?,
-                    Some("reasoning") => acc.resolve_stream_index(
-                        StreamedTextKind::Reasoning,
-                        explicit_index,
-                        item_id.as_ref(),
-                    )?,
-                    _ => acc.resolve_index(explicit_index, item_id.as_ref())?,
-                };
-                if item_type == Some("message")
-                    && guards.has_healer()
-                    && guards.was_text_item_healed(output_index)
-                {
-                    guards
-                        .flush_healed_item_into_sink(acc, output_index, item_id.as_ref(), sink)
-                        .await?;
-                    acc.close_healed_text_item(output_index, item_id.as_ref());
-                } else if let Some(stored_index) =
-                    ingest_output_item(acc, output_index, item_id.as_ref(), item, id_alloc, true)?
-                {
-                    if let Some(kind) = item_type {
-                        guards
-                            .finalize_ingested_item(acc, kind, stored_index, false, sink)
-                            .await?;
-                    }
-                    if let Some(item_json) = reasoning_item(item).and_then(|_| frame_item(trimmed))
+                    )?;
+                    if kind == OutputItemKind::Text
+                        && guards.has_healer()
+                        && guards.was_text_item_healed(target_key)
                     {
-                        acc.keep_signed_item(stored_index, item_json);
+                        guards
+                            .flush_healed_item_into_sink(acc, target_key, item_id.as_ref(), sink)
+                            .await?;
+                        acc.close_healed_text_item(target_key, item_id.as_ref());
+                    } else {
+                        ingest_output_item(
+                            acc,
+                            target_key,
+                            kind,
+                            item_id.as_ref(),
+                            item,
+                            id_alloc,
+                            true,
+                        )?;
+                        guards
+                            .finalize_ingested_item(acc, kind, target_key, false, sink)
+                            .await?;
+                        if kind == OutputItemKind::Reasoning {
+                            if let Some(item_json) = frame_item(trimmed) {
+                                acc.keep_signed_item(target_key, item_json);
+                            }
+                        }
                     }
                 }
             }

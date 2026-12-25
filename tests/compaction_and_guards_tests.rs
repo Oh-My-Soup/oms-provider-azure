@@ -2542,14 +2542,15 @@ async fn colliding_output_index_with_stream_guards_heals_text_and_detects_reason
         "expected ThinkingLoopDetected on colliding reasoning delta, got {err3:?}"
     );
 
-    // 4. Overlong `item_id` fails closed with `AzureError::Contract` even with stream guards armed.
+    // 4. Overlong `item_id` (>256 bytes) is treated as absent on non-call healed text deltas,
+    //    while tool calls still fail closed with `AzureError::Contract` with stream guards armed.
     let bad_id = "x".repeat(300);
-    let invalid_id_sse = [
+    let overlong_non_call_sse = [
         sse_frame(&json!({
             "type": "response.output_text.delta",
             "output_index": 0,
             "item_id": bad_id,
-            "delta": "Hello"
+            "delta": "<think>secret</think>Hello"
         })),
         sse_frame(&json!({
             "type": "response.completed",
@@ -2557,12 +2558,48 @@ async fn colliding_output_index_with_stream_guards_heals_text_and_detects_reason
         })),
     ]
     .concat();
-    let (tx4, _rx4) = mpsc::channel(32);
-    let err4 = parse_responses_chunks_with_guards(
-        [invalid_id_sse.as_bytes()],
+    let (tx4a, _rx4a) = mpsc::channel(32);
+    let res4a = parse_responses_chunks_with_guards(
+        [overlong_non_call_sse.as_bytes()],
         &ctx,
         &LogicalCallIdAllocator::default(),
-        &tx4,
+        &tx4a,
+        &AzureStreamGuards::standard(),
+    )
+    .await
+    .expect("overlong non-call item_id must be ignored and still heal text");
+    assert_eq!(
+        res4a.assistant_content,
+        vec![
+            ContentBlock::Reasoning {
+                text: "secret".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "Hello".to_owned(),
+            },
+        ]
+    );
+
+    let invalid_call_id_sse = [
+        sse_frame(&json!({
+            "type": "response.function_call_arguments.delta",
+            "output_index": 0,
+            "item_id": bad_id,
+            "delta": "{}"
+        })),
+        sse_frame(&json!({
+            "type": "response.completed",
+            "response": { "id": "resp_bad_call_id", "status": "completed" }
+        })),
+    ]
+    .concat();
+    let (tx4b, _rx4b) = mpsc::channel(32);
+    let err4 = parse_responses_chunks_with_guards(
+        [invalid_call_id_sse.as_bytes()],
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        &tx4b,
         &AzureStreamGuards::standard(),
     )
     .await
