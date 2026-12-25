@@ -439,6 +439,9 @@ async fn process_sse_frame(
             }
         }
 
+        // `response.cancelled` is not listed for foreground (non-background) streams in the
+        // Foundry or OpenAI references; handled defensively so proxies or future API extensions
+        // emitting it still suppress tool calls and continuations.
         "response.completed" | "response.incomplete" | "response.cancelled" => {
             let response = payload.get("response").unwrap_or(&payload);
             ingest_response_object(acc, response, trimmed, ctx, id_alloc, event_tx, false).await?;

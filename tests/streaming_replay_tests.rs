@@ -1020,7 +1020,7 @@ async fn a_done_marker_without_the_final_response_runs_only_complete_calls() {
 }
 
 #[tokio::test]
-async fn cancelled_or_aborted_responses_turn_suppresses_host_tool_calls() {
+async fn cancelled_responses_suppress_host_tool_calls_and_continuations() {
     let has_proposed_tool = |events: &[ProviderEvent]| {
         events
             .iter()
@@ -1070,27 +1070,7 @@ async fn cancelled_or_aborted_responses_turn_suppresses_host_tool_calls() {
         assert!(!has_proposed_tool(&events));
     }
 
-    // Non-terminal (`queued`, `in_progress`) and unknown statuses return a typed provider failure
-    // and never propose tool calls or emit `Completed`.
-    for status in ["queued", "in_progress", "aborted"] {
-        for arguments in ["", "{\"force\":", "{\"force\":true}"] {
-            let (result, events) = run_body(&json_response(status, arguments)).await;
-            assert!(
-                matches!(
-                    result,
-                    Err(AzureError::ProviderResponseFailed {
-                        code: Some(ref code),
-                        ..
-                    }) if code == status
-                ),
-                "status={status} args={arguments} got={result:?}"
-            );
-            assert!(!has_finished(&events), "status={status} args={arguments}");
-        }
-    }
-
-    // `status: "incomplete"` with `reason: "cancelled"` suppresses host tool calls cleanly, while
-    // an unexpected incomplete reason fails the turn rather than returning an empty success.
+    // `status: "incomplete"` with `reason: "cancelled"` suppresses host tool calls cleanly.
     let incomplete_cancelled = json!({
         "id": "resp_inc",
         "status": "incomplete",
@@ -1108,37 +1088,8 @@ async fn cancelled_or_aborted_responses_turn_suppresses_host_tool_calls() {
     assert_eq!(result.continuation, None);
     assert!(!has_proposed_tool(&events));
 
-    let incomplete_unknown = json!({
-        "id": "resp_inc",
-        "status": "incomplete",
-        "incomplete_details": {"reason": "upstream_error"},
-        "output": [{
-            "id": "fc_1", "type": "function_call", "call_id": "call_1",
-            "name": "cleanup", "arguments": "{\"force\":true}"
-        }]
-    })
-    .to_string();
-    let (result, events) = run_body(&incomplete_unknown).await;
-    assert!(matches!(
-        result,
-        Err(AzureError::ProviderResponseFailed {
-            code: Some(ref code),
-            ..
-        }) if code == "upstream_error"
-    ));
-    assert!(!has_finished(&events));
-
-    // Blank or whitespace-only `status` must not regress to Error or drop valid tool calls.
-    for blank in ["", "   "] {
-        let (result, events) = run_body(&json_response(blank, "{\"force\":true}")).await;
-        let result = result.unwrap();
-        assert_eq!(result.finish_reason, ProviderFinishReason::ToolCalls);
-        assert_eq!(result.tool_calls.len(), 1);
-        assert!(has_proposed_tool(&events));
-    }
-
-    // Streaming `response.cancelled` (with or without trailing `[DONE]`) keeps partial text,
-    // suppresses host tool calls, and drops continuation.
+    // Defensive streaming `response.cancelled` (with or without trailing `[DONE]`) keeps partial
+    // text, suppresses host tool calls, and drops continuation.
     for arguments in ["", "{\"force\":true}"] {
         let partial = frame(&json!({
             "type": "response.output_text.delta", "output_index": 0, "delta": "Partial"
@@ -1166,5 +1117,133 @@ async fn cancelled_or_aborted_responses_turn_suppresses_host_tool_calls() {
             assert_eq!(result.continuation, None);
             assert!(!has_proposed_tool(&events));
         }
+    }
+}
+
+#[tokio::test]
+async fn documented_incomplete_limit_reasons_preserve_streamed_text_with_length_finish() {
+    for reason in [
+        "max_output_tokens",
+        "max_messages",
+        "reasoning_deadline_exceeded",
+    ] {
+        let body = [
+            frame(&json!({
+                "type": "response.output_text.delta", "output_index": 0, "delta": "Partial "
+            })),
+            frame(&json!({
+                "type": "response.output_text.delta", "output_index": 0, "delta": "answer"
+            })),
+            frame(&json!({
+                "type": "response.incomplete",
+                "response": {
+                    "id": "resp_limit",
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": reason}
+                }
+            })),
+        ]
+        .concat();
+        let (result, events) = run_body(&body).await;
+        let result = result.unwrap_or_else(|err| panic!("reason={reason} failed: {err:?}"));
+        assert_eq!(
+            result.finish_reason,
+            ProviderFinishReason::Length,
+            "reason={reason}"
+        );
+        assert_eq!(
+            result.assistant_content,
+            [text("Partial answer")],
+            "reason={reason}"
+        );
+        assert!(has_finished(&events), "reason={reason}");
+    }
+}
+
+#[tokio::test]
+async fn non_terminal_and_unknown_response_statuses_fail_closed() {
+    let json_response = |status: &str, arguments: &str| {
+        json!({
+            "id": "resp_1",
+            "status": status,
+            "output": [{
+                "id": "fc_1", "type": "function_call", "call_id": "call_1",
+                "name": "cleanup", "arguments": arguments
+            }]
+        })
+        .to_string()
+    };
+
+    for status in ["queued", "in_progress", "aborted"] {
+        for arguments in ["", "{\"force\":", "{\"force\":true}"] {
+            let (result, events) = run_body(&json_response(status, arguments)).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(AzureError::ProviderResponseFailed {
+                        code: Some(ref code),
+                        ref message,
+                    }) if code == status && message.contains(status)
+                ),
+                "status={status} args={arguments} got={result:?}"
+            );
+            assert!(!has_finished(&events), "status={status} args={arguments}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn unexpected_incomplete_reasons_fail_closed_with_reason_code() {
+    for (status, reason) in [
+        ("incomplete", "upstream_error"),
+        ("incomplete", "steered"),
+        ("completed", "upstream_error"),
+    ] {
+        let body = json!({
+            "id": "resp_inc",
+            "status": status,
+            "incomplete_details": {"reason": reason},
+            "output": [{
+                "id": "fc_1", "type": "function_call", "call_id": "call_1",
+                "name": "cleanup", "arguments": "{\"force\":true}"
+            }]
+        })
+        .to_string();
+        let (result, events) = run_body(&body).await;
+        assert!(
+            matches!(
+                result,
+                Err(AzureError::ProviderResponseFailed {
+                    code: Some(ref code),
+                    ref message,
+                }) if code == reason && message.contains(reason)
+            ),
+            "status={status} reason={reason} got={result:?}"
+        );
+        assert!(!has_finished(&events), "status={status} reason={reason}");
+    }
+}
+
+#[tokio::test]
+async fn blank_response_status_preserves_valid_tool_calls() {
+    for blank in ["", "   "] {
+        let body = json!({
+            "id": "resp_blank",
+            "status": blank,
+            "output": [{
+                "id": "fc_1", "type": "function_call", "call_id": "call_1",
+                "name": "cleanup", "arguments": "{\"force\":true}"
+            }]
+        })
+        .to_string();
+        let (result, events) = run_body(&body).await;
+        let result = result.unwrap();
+        assert_eq!(result.finish_reason, ProviderFinishReason::ToolCalls);
+        assert_eq!(result.tool_calls.len(), 1);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ProviderEvent::ToolCallProposed(_)))
+        );
     }
 }

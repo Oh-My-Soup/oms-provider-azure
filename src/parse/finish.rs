@@ -55,11 +55,8 @@ pub(super) async fn finalize_turn(
         acc.incomplete_reason.as_deref(),
         acc.had_refusal,
     ) {
-        ResponseEnd::ContentFilter => {
-            return finish_isolated_refusal(&mut acc, true, usage, has_usage, event_tx).await;
-        }
-        ResponseEnd::Refusal => {
-            return finish_isolated_refusal(&mut acc, false, usage, has_usage, event_tx).await;
+        ResponseEnd::Isolated(kind) => {
+            return finish_isolated_refusal(&mut acc, kind, event_tx).await;
         }
         ResponseEnd::Cancelled => {
             // A cancelled turn never proposes tool calls, produces replay attachments,
@@ -98,25 +95,35 @@ pub(super) async fn finalize_turn(
             send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
             return Ok(result);
         }
-        ResponseEnd::UnexpectedStatus {
-            status,
-            incomplete_reason,
-        } => {
-            return Err(unexpected_status_error(status, incomplete_reason));
+        ResponseEnd::UnexpectedStatus(status) => {
+            return Err(AzureError::ProviderResponseFailed {
+                code: Some(scrub_error_label(status)),
+                message: scrub_error_message(&format!(
+                    "Azure OpenAI response ended with non-terminal or unexpected status `{status}`"
+                )),
+            });
+        }
+        ResponseEnd::UnexpectedReason(reason) => {
+            return Err(AzureError::ProviderResponseFailed {
+                code: Some(scrub_error_label(reason)),
+                message: scrub_error_message(&format!(
+                    "Azure OpenAI response ended with unexpected incomplete reason `{reason}`"
+                )),
+            });
         }
         ResponseEnd::Complete => NormalEnd::Complete,
-        ResponseEnd::TokenLimit => NormalEnd::TokenLimit,
+        ResponseEnd::LimitReached => NormalEnd::LimitReached,
     };
 
     // RFC-0001 B4 / Scenario 2: Validate native `call_id` correlation across the ENTIRE
     // host-owned batch BEFORE emitting ANY `ToolCallProposed` or `Completed` event.
     validate_host_call_batch(&acc.items)?;
-    // The token limit can only cut off the last item. Without the final response, any call can
+    // A turn limit can only cut off the last item. Without the final response, any call can
     // lack its arguments.
     let unconfirmed_items = if acc.lacks_final_response {
         acc.items.len()
     } else {
-        usize::from(normal_end == NormalEnd::TokenLimit)
+        usize::from(normal_end == NormalEnd::LimitReached)
     };
     for item in acc.items.values().rev().take(unconfirmed_items) {
         if let OutputItemState::FunctionCall(fc) = item {
@@ -451,51 +458,52 @@ pub fn build_replay_attachments(
     Ok(attachments)
 }
 
+/// Isolated terminal disposition for safety/policy filtering or model refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IsolationKind {
+    ContentFilter,
+    Refusal,
+}
+
 /// Isolated terminal finish for refusal or `content_filter`: never proposes tool calls and
 /// returns no assistant content, replay attachments, or continuation.
 async fn finish_isolated_refusal(
     acc: &mut StreamAccumulator,
-    is_content_filter: bool,
-    usage: oms_contracts::TokenUsage,
-    has_usage: bool,
+    kind: IsolationKind,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, AzureError> {
     if !acc.refusal_emitted {
         acc.refusal_emitted = true;
         let buffered = std::mem::take(&mut acc.refusal_buf);
-        let (provider_code, message) = if is_content_filter {
-            let msg = if buffered.trim().is_empty() {
-                "Azure OpenAI Responses turn isolated due to content_filter".to_owned()
-            } else {
-                buffered
-            };
-            (Some("content_filter".to_owned()), msg)
+        let (provider_code, default_message) = match kind {
+            IsolationKind::ContentFilter => (
+                "content_filter",
+                "Azure OpenAI Responses turn isolated due to content_filter",
+            ),
+            IsolationKind::Refusal => ("refusal", "Azure OpenAI Responses turn ended with refusal"),
+        };
+        let message = if buffered.trim().is_empty() {
+            default_message.to_owned()
         } else {
-            let msg = if buffered.trim().is_empty() {
-                "Azure OpenAI Responses turn ended with refusal".to_owned()
-            } else {
-                buffered
-            };
-            (Some("refusal".to_owned()), msg)
+            buffered
         };
         send_event(
             event_tx,
             ProviderEvent::RefusalDiagnostic {
                 message,
-                provider_code,
+                provider_code: Some(provider_code.to_owned()),
             },
         )
         .await?;
     }
 
-    if has_usage {
+    if let Some(usage) = acc.usage {
         send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
     }
 
-    let finish_reason = if is_content_filter {
-        ProviderFinishReason::ContentFilter
-    } else {
-        ProviderFinishReason::Refusal
+    let finish_reason = match kind {
+        IsolationKind::ContentFilter => ProviderFinishReason::ContentFilter,
+        IsolationKind::Refusal => ProviderFinishReason::Refusal,
     };
 
     let result = ProviderTurnResult {
@@ -503,7 +511,7 @@ async fn finish_isolated_refusal(
         assistant_content: Vec::new(),
         tool_calls: Vec::new(),
         finish_reason,
-        usage,
+        usage: acc.usage.unwrap_or_default(),
         replay_attachments: Vec::new(),
         continuation: None,
     };
@@ -516,21 +524,18 @@ async fn finish_isolated_refusal(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResponseEnd<'a> {
     Complete,
-    TokenLimit,
-    ContentFilter,
-    Refusal,
+    LimitReached,
+    Isolated(IsolationKind),
     Cancelled,
-    UnexpectedStatus {
-        status: Option<&'a str>,
-        incomplete_reason: Option<&'a str>,
-    },
+    UnexpectedStatus(&'a str),
+    UnexpectedReason(&'a str),
 }
 
 /// Normal turn endings after refusal, cancellation, and unexpected-status errors are handled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NormalEnd {
     Complete,
-    TokenLimit,
+    LimitReached,
 }
 
 fn classify_response_end<'a>(
@@ -539,10 +544,10 @@ fn classify_response_end<'a>(
     had_refusal: bool,
 ) -> ResponseEnd<'a> {
     if status == Some("content_filter") || incomplete_reason == Some("content_filter") {
-        return ResponseEnd::ContentFilter;
+        return ResponseEnd::Isolated(IsolationKind::ContentFilter);
     }
     if had_refusal {
-        return ResponseEnd::Refusal;
+        return ResponseEnd::Isolated(IsolationKind::Refusal);
     }
     if status == Some("cancelled") || incomplete_reason == Some("cancelled") {
         return ResponseEnd::Cancelled;
@@ -550,52 +555,18 @@ fn classify_response_end<'a>(
     match status {
         Some("completed") | None => match incomplete_reason {
             None => ResponseEnd::Complete,
-            Some("max_output_tokens") => ResponseEnd::TokenLimit,
-            Some(_) => ResponseEnd::UnexpectedStatus {
-                status,
-                incomplete_reason,
-            },
+            Some("max_output_tokens" | "max_messages" | "reasoning_deadline_exceeded") => {
+                ResponseEnd::LimitReached
+            }
+            Some(reason) => ResponseEnd::UnexpectedReason(reason),
         },
         Some("incomplete") => match incomplete_reason {
-            None | Some("max_output_tokens") => ResponseEnd::TokenLimit,
-            Some(_) => ResponseEnd::UnexpectedStatus {
-                status,
-                incomplete_reason,
-            },
+            None | Some("max_output_tokens" | "max_messages" | "reasoning_deadline_exceeded") => {
+                ResponseEnd::LimitReached
+            }
+            Some(reason) => ResponseEnd::UnexpectedReason(reason),
         },
-        Some(_) => ResponseEnd::UnexpectedStatus {
-            status,
-            incomplete_reason,
-        },
-    }
-}
-
-/// Convert a non-terminal (`queued`, `in_progress`) or unknown Responses status/reason into a
-/// typed failure so the caller never adopts an empty or aborted turn as a completed reply.
-fn unexpected_status_error(status: Option<&str>, incomplete_reason: Option<&str>) -> AzureError {
-    match (status, incomplete_reason) {
-        (Some("incomplete"), Some(reason)) => AzureError::ProviderResponseFailed {
-            code: Some(scrub_error_label(reason)),
-            message: scrub_error_message(&format!(
-                "Azure OpenAI response ended incomplete with unexpected reason `{reason}`"
-            )),
-        },
-        (Some(st), _) => AzureError::ProviderResponseFailed {
-            code: Some(scrub_error_label(st)),
-            message: scrub_error_message(&format!(
-                "Azure OpenAI response ended with non-terminal or unexpected status `{st}`"
-            )),
-        },
-        (None, Some(reason)) => AzureError::ProviderResponseFailed {
-            code: Some(scrub_error_label(reason)),
-            message: scrub_error_message(&format!(
-                "Azure OpenAI response ended with unexpected incomplete reason `{reason}`"
-            )),
-        },
-        (None, None) => AzureError::ProviderResponseFailed {
-            code: None,
-            message: "Azure OpenAI response ended with unexpected status".to_owned(),
-        },
+        Some(other) => ResponseEnd::UnexpectedStatus(other),
     }
 }
 
@@ -608,6 +579,6 @@ const fn determine_finish_reason(
     }
     match normal_end {
         NormalEnd::Complete => ProviderFinishReason::Stop,
-        NormalEnd::TokenLimit => ProviderFinishReason::Length,
+        NormalEnd::LimitReached => ProviderFinishReason::Length,
     }
 }
