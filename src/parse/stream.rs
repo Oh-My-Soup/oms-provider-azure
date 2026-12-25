@@ -9,8 +9,9 @@ use super::{
     ParseContext,
     finish::finalize_turn,
     output_items::{
-        StreamAccumulator, StreamedTextKind, ingest_output_item, ingest_response_object,
-        parse_item_id, reasoning_item,
+        OutputItemKind, StreamAccumulator, StreamedTextKind, ingest_output_item,
+        ingest_response_object, item_kind, parse_call_item_id, parse_item_id_for_kind,
+        parse_non_call_item_id,
     },
 };
 use crate::{
@@ -247,8 +248,13 @@ async fn process_sse_frame(
             ensure_acknowledged(acc, ctx, event_tx).await?;
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             let output_index = parse_output_index(&payload)?;
-            let item_id = parse_item_id(payload.get("item_id").and_then(Value::as_str))?;
-            acc.push_text_delta(output_index, item_id.as_ref(), delta)?;
+            let item_id = parse_non_call_item_id(payload.get("item_id").and_then(Value::as_str));
+            acc.push_streamed_delta(
+                StreamedTextKind::Text,
+                output_index,
+                item_id.as_ref(),
+                delta,
+            )?;
             if !delta.is_empty() {
                 send_event(
                     event_tx,
@@ -264,8 +270,14 @@ async fn process_sse_frame(
             ensure_acknowledged(acc, ctx, event_tx).await?;
             if let Some(full_text) = payload.get("text").and_then(Value::as_str) {
                 let output_index = parse_output_index(&payload)?;
-                let item_id = parse_item_id(payload.get("item_id").and_then(Value::as_str))?;
-                acc.finish_text(output_index, item_id.as_ref(), full_text)?;
+                let item_id =
+                    parse_non_call_item_id(payload.get("item_id").and_then(Value::as_str));
+                acc.finish_streamed_text(
+                    StreamedTextKind::Text,
+                    output_index,
+                    item_id.as_ref(),
+                    full_text,
+                )?;
             }
         }
 
@@ -274,8 +286,14 @@ async fn process_sse_frame(
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             if !delta.is_empty() {
                 let output_index = parse_output_index(&payload)?;
-                let item_id = parse_item_id(payload.get("item_id").and_then(Value::as_str))?;
-                acc.push_reasoning_delta(output_index, item_id.as_ref(), delta)?;
+                let item_id =
+                    parse_non_call_item_id(payload.get("item_id").and_then(Value::as_str));
+                acc.push_streamed_delta(
+                    StreamedTextKind::Reasoning,
+                    output_index,
+                    item_id.as_ref(),
+                    delta,
+                )?;
                 send_event(
                     event_tx,
                     ProviderEvent::ReasoningDelta {
@@ -290,8 +308,14 @@ async fn process_sse_frame(
             ensure_acknowledged(acc, ctx, event_tx).await?;
             if let Some(full_text) = payload.get("text").and_then(Value::as_str) {
                 let output_index = parse_output_index(&payload)?;
-                let item_id = parse_item_id(payload.get("item_id").and_then(Value::as_str))?;
-                acc.finish_reasoning(output_index, item_id.as_ref(), full_text)?;
+                let item_id =
+                    parse_non_call_item_id(payload.get("item_id").and_then(Value::as_str));
+                acc.finish_streamed_text(
+                    StreamedTextKind::Reasoning,
+                    output_index,
+                    item_id.as_ref(),
+                    full_text,
+                )?;
             }
         }
 
@@ -323,11 +347,25 @@ async fn process_sse_frame(
 
         "response.output_item.added" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
-            let item_id = parse_item_id(payload.pointer("/item/id").and_then(Value::as_str))?;
-            let output_index =
-                acc.resolve_index(parse_output_index(&payload)?, item_id.as_ref())?;
             if let Some(item) = payload.get("item") {
-                ingest_output_item(acc, output_index, item_id.as_ref(), item, id_alloc, false)?;
+                if let Some(kind) = item_kind(item) {
+                    let item_id =
+                        parse_item_id_for_kind(item.get("id").and_then(Value::as_str), kind)?;
+                    let target_key = acc.resolve_item_key(
+                        kind,
+                        parse_output_index(&payload)?,
+                        item_id.as_ref(),
+                    )?;
+                    ingest_output_item(
+                        acc,
+                        target_key,
+                        kind,
+                        item_id.as_ref(),
+                        item,
+                        id_alloc,
+                        false,
+                    )?;
+                }
             }
         }
 
@@ -335,7 +373,7 @@ async fn process_sse_frame(
             ensure_acknowledged(acc, ctx, event_tx).await?;
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             let output_index = parse_output_index(&payload)?;
-            let item_id = parse_item_id(payload.get("item_id").and_then(Value::as_str))?;
+            let item_id = parse_call_item_id(payload.get("item_id").and_then(Value::as_str))?;
 
             let call = acc.pending_call(output_index, item_id.as_ref(), id_alloc)?;
             call.arguments_buf.push_str(delta);
@@ -355,7 +393,7 @@ async fn process_sse_frame(
         "response.function_call_arguments.done" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
             let output_index = parse_output_index(&payload)?;
-            let item_id = parse_item_id(payload.get("item_id").and_then(Value::as_str))?;
+            let item_id = parse_call_item_id(payload.get("item_id").and_then(Value::as_str))?;
             let done_args = payload
                 .get("arguments")
                 .and_then(Value::as_str)
@@ -376,27 +414,27 @@ async fn process_sse_frame(
         "response.output_item.done" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
             if let Some(item) = payload.get("item") {
-                let item_id = parse_item_id(item.get("id").and_then(Value::as_str))?;
-                let explicit_index = parse_output_index(&payload)?;
-                let output_index = match item.get("type").and_then(Value::as_str) {
-                    Some("message") => acc.resolve_stream_index(
-                        StreamedTextKind::Text,
-                        explicit_index,
+                if let Some(kind) = item_kind(item) {
+                    let item_id =
+                        parse_item_id_for_kind(item.get("id").and_then(Value::as_str), kind)?;
+                    let target_key = acc.resolve_item_key(
+                        kind,
+                        parse_output_index(&payload)?,
                         item_id.as_ref(),
-                    )?,
-                    Some("reasoning") => acc.resolve_stream_index(
-                        StreamedTextKind::Reasoning,
-                        explicit_index,
+                    )?;
+                    ingest_output_item(
+                        acc,
+                        target_key,
+                        kind,
                         item_id.as_ref(),
-                    )?,
-                    _ => acc.resolve_index(explicit_index, item_id.as_ref())?,
-                };
-                if let Some(stored_index) =
-                    ingest_output_item(acc, output_index, item_id.as_ref(), item, id_alloc, true)?
-                {
-                    if let Some(item_json) = reasoning_item(item).and_then(|_| frame_item(trimmed))
-                    {
-                        acc.keep_signed_item(stored_index, item_json);
+                        item,
+                        id_alloc,
+                        true,
+                    )?;
+                    if kind == OutputItemKind::Reasoning {
+                        if let Some(item_json) = frame_item(trimmed) {
+                            acc.keep_signed_item(target_key, item_json);
+                        }
                     }
                 }
             }

@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 
 use super::{
     AzureCallCorrelation, AzureReplayPayload, ParseContext,
-    output_items::{OutputItemState, StreamAccumulator},
+    output_items::{OutputItemState, OutputSlotKey, StreamAccumulator},
     stream::send_event,
 };
 use crate::{
@@ -298,7 +298,9 @@ fn reject_cut_off_call(tool_name: &str, arguments: &str) -> Result<(), AzureErro
     )))
 }
 
-fn validate_host_call_batch(items: &BTreeMap<usize, OutputItemState>) -> Result<(), AzureError> {
+fn validate_host_call_batch(
+    items: &BTreeMap<OutputSlotKey, OutputItemState>,
+) -> Result<(), AzureError> {
     let native_calls = items.values().filter_map(|item| match item {
         OutputItemState::FunctionCall(fc) => Some(NativeCall {
             logical_call_id: fc.logical_call_id,
