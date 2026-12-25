@@ -9,9 +9,9 @@ use super::{
     ParseContext,
     finish::{finalize_turn, malformed_correlation},
     output_items::{
-        OutputItemKind, OutputItemTarget, StreamAccumulator, StreamedTextKind, ingest_output_item,
-        ingest_response_object, item_kind, parse_call_item_id, parse_item_id_for_kind,
-        parse_non_call_item_id,
+        OutputItemKind, OutputItemTarget, OutputSlotKey, StreamAccumulator, StreamedTextKind,
+        ingest_output_item, ingest_response_object, item_kind, parse_call_item_id,
+        parse_item_id_for_kind, parse_non_call_item_id,
     },
 };
 use crate::{
@@ -204,6 +204,44 @@ fn parse_output_index(payload: &Value) -> Result<Option<usize>, AzureError> {
         .transpose()
 }
 
+/// Store the item of an `output_item` event in the slot that the event names.
+///
+/// Returns the item's kind and slot, or `None` when the event has no item of a supported type.
+fn ingest_item_event<'a>(
+    acc: &mut StreamAccumulator,
+    payload: &'a Value,
+    id_alloc: &LogicalCallIdAllocator,
+    is_final: bool,
+) -> Result<Option<(OutputItemKind<'a>, OutputSlotKey)>, AzureError> {
+    let Some(item) = payload.get("item") else {
+        return Ok(None);
+    };
+    let Some(kind) = item_kind(item) else {
+        return Ok(None);
+    };
+
+    let output_index = parse_output_index(payload)?;
+    let item_id = parse_item_id_for_kind(item.get("id").and_then(Value::as_str), kind)?;
+    let call_id = (kind == OutputItemKind::FunctionCall)
+        .then(|| item.get("call_id").and_then(Value::as_str))
+        .flatten();
+    let slot_key = acc.resolve_item_key(kind, output_index, item_id.as_ref(), call_id)?;
+
+    ingest_output_item(
+        acc,
+        OutputItemTarget {
+            slot_key,
+            event_output_index: output_index,
+            kind,
+            item_id: item_id.as_ref(),
+            is_final,
+        },
+        item,
+        id_alloc,
+    )?;
+    Ok(Some((kind, slot_key)))
+}
+
 /// Apply one frame. Returns `true` when the response is complete.
 async fn process_sse_frame(
     sse_event_name: Option<&str>,
@@ -347,30 +385,7 @@ async fn process_sse_frame(
 
         "response.output_item.added" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
-            if let Some(item) = payload.get("item") {
-                if let Some(kind) = item_kind(item) {
-                    let output_index = parse_output_index(&payload)?;
-                    let item_id =
-                        parse_item_id_for_kind(item.get("id").and_then(Value::as_str), kind)?;
-                    let call_id = (kind == OutputItemKind::FunctionCall)
-                        .then(|| item.get("call_id").and_then(Value::as_str))
-                        .flatten();
-                    let target_key =
-                        acc.resolve_item_key(kind, output_index, item_id.as_ref(), call_id)?;
-                    ingest_output_item(
-                        acc,
-                        OutputItemTarget {
-                            slot_key: target_key,
-                            event_output_index: output_index,
-                            kind,
-                            item_id: item_id.as_ref(),
-                            is_final: false,
-                        },
-                        item,
-                        id_alloc,
-                    )?;
-                }
-            }
+            ingest_item_event(acc, &payload, id_alloc, false)?;
         }
 
         "response.function_call_arguments.delta" => {
@@ -435,33 +450,10 @@ async fn process_sse_frame(
 
         "response.output_item.done" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
-            if let Some(item) = payload.get("item") {
-                if let Some(kind) = item_kind(item) {
-                    let output_index = parse_output_index(&payload)?;
-                    let item_id =
-                        parse_item_id_for_kind(item.get("id").and_then(Value::as_str), kind)?;
-                    let call_id = (kind == OutputItemKind::FunctionCall)
-                        .then(|| item.get("call_id").and_then(Value::as_str))
-                        .flatten();
-                    let target_key =
-                        acc.resolve_item_key(kind, output_index, item_id.as_ref(), call_id)?;
-                    ingest_output_item(
-                        acc,
-                        OutputItemTarget {
-                            slot_key: target_key,
-                            event_output_index: output_index,
-                            kind,
-                            item_id: item_id.as_ref(),
-                            is_final: true,
-                        },
-                        item,
-                        id_alloc,
-                    )?;
-                    if kind == OutputItemKind::Reasoning {
-                        if let Some(item_json) = frame_item(trimmed) {
-                            acc.keep_signed_item(target_key, item_json);
-                        }
-                    }
+            let ingested = ingest_item_event(acc, &payload, id_alloc, true)?;
+            if let Some((OutputItemKind::Reasoning, slot_key)) = ingested {
+                if let Some(item_json) = frame_item(trimmed) {
+                    acc.keep_signed_item(slot_key, item_json);
                 }
             }
         }

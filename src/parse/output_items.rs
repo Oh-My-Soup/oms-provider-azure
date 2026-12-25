@@ -534,24 +534,27 @@ pub(super) async fn ingest_response_object(
                 id_alloc,
             )?;
             claimed_keys.insert(target_key);
-            if *kind == OutputItemKind::Reasoning {
-                if let Some(item_json) = item_texts.get(idx) {
-                    acc.keep_signed_item(target_key, item_json);
-                }
+
+            let signed_json = item_texts
+                .get(idx)
+                .filter(|_| *kind == OutputItemKind::Reasoning);
+            if let Some(item_json) = signed_json {
+                acc.keep_signed_item(target_key, item_json);
             }
 
-            if emit_text_deltas && !existed_before {
-                if let Some(OutputItemState::Text { text, .. }) = acc.items.get(&target_key) {
-                    if !text.is_empty() {
-                        send_event(
-                            event_tx,
-                            ProviderEvent::TextDelta {
-                                delta: text.clone(),
-                            },
-                        )
-                        .await?;
-                    }
+            match acc.items.get(&target_key) {
+                Some(OutputItemState::Text { text, .. })
+                    if emit_text_deltas && !existed_before && !text.is_empty() =>
+                {
+                    send_event(
+                        event_tx,
+                        ProviderEvent::TextDelta {
+                            delta: text.clone(),
+                        },
+                    )
+                    .await?;
                 }
+                _ => {}
             }
         }
     }
@@ -684,16 +687,7 @@ pub(super) fn ingest_output_item(
                 }
             }
             match acc.items.entry(target_key) {
-                Entry::Occupied(mut occ) => {
-                    if let OutputItemState::Text { text, closed, .. } = occ.get_mut() {
-                        if text.is_empty() && !extracted_text.is_empty() {
-                            *text = extracted_text;
-                        }
-                        if is_final {
-                            *closed = true;
-                        }
-                    }
-                }
+                Entry::Occupied(mut occ) => occ.get_mut().merge_text(extracted_text, is_final),
                 Entry::Vacant(vac) => {
                     vac.insert(OutputItemState::Text {
                         text: extracted_text,
@@ -723,23 +717,8 @@ pub(super) fn ingest_output_item(
 
             match acc.items.entry(target_key) {
                 Entry::Occupied(mut occ) => {
-                    if let OutputItemState::Reasoning {
-                        text,
-                        signature: existing_sig,
-                        closed,
-                        ..
-                    } = occ.get_mut()
-                    {
-                        if text.is_empty() && !reasoning_text.is_empty() {
-                            *text = reasoning_text;
-                        }
-                        if existing_sig.is_none() {
-                            *existing_sig = signature;
-                        }
-                        if is_final {
-                            *closed = true;
-                        }
-                    }
+                    occ.get_mut()
+                        .merge_reasoning(reasoning_text, signature, is_final);
                 }
                 Entry::Vacant(vac) => {
                     vac.insert(OutputItemState::Reasoning {
@@ -755,21 +734,7 @@ pub(super) fn ingest_output_item(
 
         OutputItemKind::ProviderCall(item_type) => match acc.items.entry(target_key) {
             Entry::Occupied(mut occ) => {
-                // The same item again, now with its id or its final fields.
-                if let OutputItemState::ProviderCall {
-                    provider_item_id,
-                    tool_name,
-                    arguments_json,
-                    ..
-                } = occ.get_mut()
-                {
-                    if tool_name == item_type {
-                        if provider_item_id.is_none() {
-                            *provider_item_id = item_id.cloned();
-                        }
-                        *arguments_json = item.clone();
-                    }
-                }
+                occ.get_mut().merge_provider_call(item_type, item_id, item);
             }
             Entry::Vacant(vac) => {
                 let logical_call_id = id_alloc.allocate()?;
