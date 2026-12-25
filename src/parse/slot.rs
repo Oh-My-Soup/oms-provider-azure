@@ -125,6 +125,78 @@ impl OutputItemState {
             }
         }
     }
+
+    /// Fill in the text of a repeated message whose streamed text was absent or empty.
+    pub(super) fn merge_text(&mut self, incoming: String, is_final: bool) {
+        let Self::Text { text, closed, .. } = self else {
+            return;
+        };
+
+        if text.is_empty() && !incoming.is_empty() {
+            *text = incoming;
+        }
+
+        if is_final {
+            *closed = true;
+        }
+    }
+
+    /// Fill in the text and signature that a repeated reasoning item still lacks.
+    pub(super) fn merge_reasoning(
+        &mut self,
+        incoming: String,
+        incoming_signature: Option<String>,
+        is_final: bool,
+    ) {
+        let Self::Reasoning {
+            text,
+            signature,
+            closed,
+            ..
+        } = self
+        else {
+            return;
+        };
+
+        if text.is_empty() && !incoming.is_empty() {
+            *text = incoming;
+        }
+
+        if signature.is_none() {
+            *signature = incoming_signature;
+        }
+
+        if is_final {
+            *closed = true;
+        }
+    }
+
+    /// Update a hosted call that arrived again, now with its ID or its final fields.
+    pub(super) fn merge_provider_call(
+        &mut self,
+        item_type: &str,
+        item_id: Option<&ProviderItemId>,
+        item: &Value,
+    ) {
+        let Self::ProviderCall {
+            provider_item_id,
+            tool_name,
+            arguments_json,
+            ..
+        } = self
+        else {
+            return;
+        };
+
+        if tool_name != item_type {
+            return;
+        }
+
+        if provider_item_id.is_none() {
+            *provider_item_id = item_id.cloned();
+        }
+        *arguments_json = item.clone();
+    }
 }
 
 #[derive(Debug, Clone)]
