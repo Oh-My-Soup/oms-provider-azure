@@ -10,7 +10,7 @@ use super::{
     finish::finalize_turn,
     output_items::{
         StreamAccumulator, StreamedTextKind, ingest_output_item, ingest_response_object,
-        reasoning_item,
+        parse_item_id, reasoning_item,
     },
 };
 use crate::{
@@ -247,8 +247,9 @@ async fn process_sse_frame(
             ensure_acknowledged(acc, ctx, event_tx).await?;
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             let output_index = parse_output_index(&payload)?;
-            let item_id = payload.get("item_id").and_then(Value::as_str);
-            if acc.push_text_delta(output_index, item_id, delta)? && !delta.is_empty() {
+            let item_id = parse_item_id(payload.get("item_id").and_then(Value::as_str))?;
+            acc.push_text_delta(output_index, item_id.as_ref(), delta)?;
+            if !delta.is_empty() {
                 send_event(
                     event_tx,
                     ProviderEvent::TextDelta {
@@ -263,8 +264,8 @@ async fn process_sse_frame(
             ensure_acknowledged(acc, ctx, event_tx).await?;
             if let Some(full_text) = payload.get("text").and_then(Value::as_str) {
                 let output_index = parse_output_index(&payload)?;
-                let item_id = payload.get("item_id").and_then(Value::as_str);
-                acc.finish_text(output_index, item_id, full_text)?;
+                let item_id = parse_item_id(payload.get("item_id").and_then(Value::as_str))?;
+                acc.finish_text(output_index, item_id.as_ref(), full_text)?;
             }
         }
 
@@ -273,16 +274,15 @@ async fn process_sse_frame(
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             if !delta.is_empty() {
                 let output_index = parse_output_index(&payload)?;
-                let item_id = payload.get("item_id").and_then(Value::as_str);
-                if acc.push_reasoning_delta(output_index, item_id, delta)? {
-                    send_event(
-                        event_tx,
-                        ProviderEvent::ReasoningDelta {
-                            delta: delta.to_owned(),
-                        },
-                    )
-                    .await?;
-                }
+                let item_id = parse_item_id(payload.get("item_id").and_then(Value::as_str))?;
+                acc.push_reasoning_delta(output_index, item_id.as_ref(), delta)?;
+                send_event(
+                    event_tx,
+                    ProviderEvent::ReasoningDelta {
+                        delta: delta.to_owned(),
+                    },
+                )
+                .await?;
             }
         }
 
@@ -290,8 +290,8 @@ async fn process_sse_frame(
             ensure_acknowledged(acc, ctx, event_tx).await?;
             if let Some(full_text) = payload.get("text").and_then(Value::as_str) {
                 let output_index = parse_output_index(&payload)?;
-                let item_id = payload.get("item_id").and_then(Value::as_str);
-                acc.finish_reasoning(output_index, item_id, full_text)?;
+                let item_id = parse_item_id(payload.get("item_id").and_then(Value::as_str))?;
+                acc.finish_reasoning(output_index, item_id.as_ref(), full_text)?;
             }
         }
 
@@ -323,10 +323,11 @@ async fn process_sse_frame(
 
         "response.output_item.added" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
-            let item_id = payload.pointer("/item/id").and_then(Value::as_str);
-            let output_index = acc.resolve_index(parse_output_index(&payload)?, item_id)?;
+            let item_id = parse_item_id(payload.pointer("/item/id").and_then(Value::as_str))?;
+            let output_index =
+                acc.resolve_index(parse_output_index(&payload)?, item_id.as_ref())?;
             if let Some(item) = payload.get("item") {
-                ingest_output_item(acc, output_index, item, id_alloc, false)?;
+                ingest_output_item(acc, output_index, item_id.as_ref(), item, id_alloc, false)?;
             }
         }
 
@@ -334,9 +335,9 @@ async fn process_sse_frame(
             ensure_acknowledged(acc, ctx, event_tx).await?;
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             let output_index = parse_output_index(&payload)?;
-            let item_id = payload.get("item_id").and_then(Value::as_str);
+            let item_id = parse_item_id(payload.get("item_id").and_then(Value::as_str))?;
 
-            let call = acc.pending_call(output_index, item_id, id_alloc)?;
+            let call = acc.pending_call(output_index, item_id.as_ref(), id_alloc)?;
             call.arguments_buf.push_str(delta);
             let logical_call_id = call.logical_call_id;
             if !delta.is_empty() {
@@ -354,14 +355,14 @@ async fn process_sse_frame(
         "response.function_call_arguments.done" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
             let output_index = parse_output_index(&payload)?;
-            let item_id = payload.get("item_id").and_then(Value::as_str);
+            let item_id = parse_item_id(payload.get("item_id").and_then(Value::as_str))?;
             let done_args = payload
                 .get("arguments")
                 .and_then(Value::as_str)
                 .filter(|args| !args.is_empty());
             let done_name = payload.get("name").and_then(Value::as_str);
 
-            let call = acc.pending_call(output_index, item_id, id_alloc)?;
+            let call = acc.pending_call(output_index, item_id.as_ref(), id_alloc)?;
             if let Some(args) = done_args {
                 call.final_arguments = Some(args.to_owned());
             }
@@ -375,24 +376,28 @@ async fn process_sse_frame(
         "response.output_item.done" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
             if let Some(item) = payload.get("item") {
-                let item_id = item.get("id").and_then(Value::as_str);
+                let item_id = parse_item_id(item.get("id").and_then(Value::as_str))?;
                 let explicit_index = parse_output_index(&payload)?;
                 let output_index = match item.get("type").and_then(Value::as_str) {
-                    Some("message") => acc.resolve_streamed_item_index(
+                    Some("message") => acc.resolve_stream_index(
                         StreamedTextKind::Text,
                         explicit_index,
-                        item_id,
+                        item_id.as_ref(),
                     )?,
-                    Some("reasoning") => acc.resolve_streamed_item_index(
+                    Some("reasoning") => acc.resolve_stream_index(
                         StreamedTextKind::Reasoning,
                         explicit_index,
-                        item_id,
+                        item_id.as_ref(),
                     )?,
-                    _ => acc.resolve_index(explicit_index, item_id)?,
+                    _ => acc.resolve_index(explicit_index, item_id.as_ref())?,
                 };
-                ingest_output_item(acc, output_index, item, id_alloc, true)?;
-                if let Some(item_json) = reasoning_item(item).and_then(|_| frame_item(trimmed)) {
-                    acc.keep_signed_item(output_index, item_json);
+                if let Some(stored_index) =
+                    ingest_output_item(acc, output_index, item_id.as_ref(), item, id_alloc, true)?
+                {
+                    if let Some(item_json) = reasoning_item(item).and_then(|_| frame_item(trimmed))
+                    {
+                        acc.keep_signed_item(stored_index, item_json);
+                    }
                 }
             }
         }
@@ -463,8 +468,10 @@ async fn read_response_body(
         return Err(AzureError::ProviderResponseFailed { code, message });
     }
 
-    let mut acc = StreamAccumulator::default();
-    acc.seen_any_event = true;
+    let mut acc = StreamAccumulator {
+        seen_any_event: true,
+        ..StreamAccumulator::default()
+    };
 
     let json = std::str::from_utf8(json_bytes).unwrap_or_default();
     ingest_response_object(&mut acc, &payload, json, ctx, id_alloc, event_tx, true).await?;

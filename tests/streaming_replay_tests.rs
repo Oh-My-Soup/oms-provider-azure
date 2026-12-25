@@ -1488,3 +1488,174 @@ async fn cancelled_or_aborted_responses_turn_suppresses_host_tool_calls() {
         }
     }
 }
+
+#[tokio::test]
+async fn explicit_output_index_collision_with_another_kind_preserves_text_reasoning_and_items() {
+    let reasoning_at_0 = frame(&json!({
+        "type": "response.output_item.added", "output_index": 0,
+        "item": {"type": "reasoning", "id": "rs_1", "summary": [{"text": "Plan"}]}
+    }));
+    let completed_minimal = frame(&json!({
+        "type": "response.completed", "response": {"id": "resp_1", "status": "completed"}
+    }));
+
+    // 1. `output_text.delta` colliding on `output_index: 0` (occupied by reasoning) must emit
+    // `TextDelta` and keep the text in an item of its own rather than silently dropping it.
+    let colliding_text_deltas = [
+        reasoning_at_0.as_str(),
+        &frame(&json!({
+            "type": "response.output_text.delta", "output_index": 0, "item_id": "msg_1",
+            "delta": "Hello"
+        })),
+        &frame(&json!({
+            "type": "response.output_text.delta", "output_index": 0, "item_id": "msg_1",
+            "delta": " world"
+        })),
+        &completed_minimal,
+    ]
+    .concat();
+    let (result, events) = run_body(&colliding_text_deltas).await;
+    let result = result.unwrap();
+    assert_eq!(
+        result.assistant_content,
+        [
+            ContentBlock::Reasoning {
+                text: "Plan".to_owned(),
+                signature: None,
+            },
+            text("Hello world"),
+        ]
+    );
+    assert!(events.contains(&ProviderEvent::TextDelta {
+        delta: "Hello".to_owned(),
+    }));
+    assert!(events.contains(&ProviderEvent::TextDelta {
+        delta: " world".to_owned(),
+    }));
+
+    // 2. `output_text.done` colliding on `output_index: 0` without deltas preserves the text.
+    let colliding_text_done = [
+        reasoning_at_0.as_str(),
+        &frame(&json!({
+            "type": "response.output_text.done", "output_index": 0, "item_id": "msg_1",
+            "text": "Done text"
+        })),
+        &completed_minimal,
+    ]
+    .concat();
+    let (result, _) = run_body(&colliding_text_done).await;
+    assert_eq!(
+        result.unwrap().assistant_content,
+        [
+            ContentBlock::Reasoning {
+                text: "Plan".to_owned(),
+                signature: None,
+            },
+            text("Done text"),
+        ]
+    );
+
+    // 3. Reasoning delta and done colliding on `output_index: 0` (occupied by a message) emit
+    // `ReasoningDelta` and preserve both items.
+    let message_at_0 = frame(&json!({
+        "type": "response.output_item.added", "output_index": 0,
+        "item": {"type": "message", "id": "msg_0", "content": [{"type": "output_text", "text": "Hi"}]}
+    }));
+    let colliding_reasoning_delta = [
+        message_at_0.as_str(),
+        &frame(&json!({
+            "type": "response.reasoning_summary_text.delta", "output_index": 0, "item_id": "rs_1",
+            "delta": "Thinking"
+        })),
+        &completed_minimal,
+    ]
+    .concat();
+    let (result, events) = run_body(&colliding_reasoning_delta).await;
+    assert_eq!(
+        result.unwrap().assistant_content,
+        [
+            text("Hi"),
+            ContentBlock::Reasoning {
+                text: "Thinking".to_owned(),
+                signature: None,
+            },
+        ]
+    );
+    assert!(events.contains(&ProviderEvent::ReasoningDelta {
+        delta: "Thinking".to_owned(),
+    }));
+
+    let colliding_reasoning_done = [
+        message_at_0.as_str(),
+        &frame(&json!({
+            "type": "response.reasoning_summary_text.done", "output_index": 0, "item_id": "rs_1",
+            "text": "Summary"
+        })),
+        &completed_minimal,
+    ]
+    .concat();
+    let (result, _) = run_body(&colliding_reasoning_done).await;
+    assert_eq!(
+        result.unwrap().assistant_content,
+        [
+            text("Hi"),
+            ContentBlock::Reasoning {
+                text: "Summary".to_owned(),
+                signature: None,
+            },
+        ]
+    );
+
+    // 4. `output_item.done` for `message`, `reasoning`, `function_call`, and `web_search_call`
+    // colliding on `output_index: 0` preserves every item without overwriting or dropping any.
+    let colliding_items = [
+        reasoning_at_0.as_str(),
+        &frame(&json!({
+            "type": "response.output_item.done", "output_index": 0,
+            "item": {
+                "type": "message", "id": "msg_1",
+                "content": [{"type": "output_text", "text": "Answer"}]
+            }
+        })),
+        &frame(&json!({
+            "type": "response.output_item.done", "output_index": 0,
+            "item": {
+                "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                "name": "read_file", "arguments": "{\"path\":\"a.rs\"}"
+            }
+        })),
+        &frame(&json!({
+            "type": "response.output_item.done", "output_index": 0,
+            "item": {"type": "web_search_call", "id": "ws_1", "status": "completed"}
+        })),
+        &completed_minimal,
+    ]
+    .concat();
+    let (result, _) = run_body(&colliding_items).await;
+    let result = result.unwrap();
+    assert_eq!(result.assistant_content.len(), 4);
+    assert_eq!(
+        result.assistant_content[0],
+        ContentBlock::Reasoning {
+            text: "Plan".to_owned(),
+            signature: None,
+        }
+    );
+    assert_eq!(result.assistant_content[1], text("Answer"));
+    assert_eq!(result.tool_calls.len(), 2);
+    assert_eq!(result.tool_calls[0].tool_name, "read_file");
+    assert_eq!(result.tool_calls[1].tool_name, "web_search_call");
+
+    // 5. An overlong `item_id` fails closed when validated into `ProviderItemId`.
+    let bad_id = "x".repeat(300);
+    let invalid_id_stream = [
+        frame(&json!({
+            "type": "response.output_text.delta", "output_index": 0, "item_id": bad_id,
+            "delta": "Hello"
+        })),
+        completed_minimal,
+    ]
+    .concat();
+    let (result, _) = run_body(&invalid_id_stream).await;
+    assert!(matches!(result, Err(AzureError::Contract(_))));
+}
