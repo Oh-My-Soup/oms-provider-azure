@@ -12,7 +12,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -23,17 +23,19 @@ use std::{
 use async_trait::async_trait;
 use oms_contracts::{
     AttemptId, AuthorizationDomain, BlobRef, BranchId, CacheRetention, CanonicalMessage,
-    CapabilityEpoch, ContentBlock, ContentDigest, ExecutionOwner, HttpBrokerRequest,
-    HttpBrokerResponse, LeaseEpoch, LogicalCallId, MessageRole, ModelRequestOptions, PolicyEpoch,
-    ProviderAccountAffinity, ProviderCallId, ProviderEvent, ProviderFinishReason,
-    ProviderRequestPlan, RedirectPolicy, RunId, SamplingParams, SecretHandleId, ServiceTier,
-    SessionId, ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
+    CapabilityEpoch, ConnectionEpoch, ContentBlock, ContentDigest, Continuation, ExecutionOwner,
+    HttpBrokerRequest, HttpBrokerResponse, LeaseEpoch, LogicalCallId, MessageRole,
+    ModelRequestOptions, PolicyEpoch, ProviderAccountAffinity, ProviderCallId, ProviderEvent,
+    ProviderFinishReason, ProviderRequestPlan, RedirectPolicy, RunId, SamplingParams,
+    SecretHandleId, ServiceTier, SessionId, ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock,
+    TurnId,
 };
 use oms_provider_azure::{
     AtomicEpochProvider, AzureAuthKind, AzureError, AzureOpenAiResponsesConfig,
-    AzureOpenAiResponsesProvider, AzureServiceTier, EncodeOptions, EpochSnapshot, FallbackReason,
-    FixedClock, ImageDetail, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
-    InMemoryImagePayloadResolver, RequestReplayStrategy, RetryPolicy,
+    AzureOpenAiResponsesProvider, AzureReasoningEffort, AzureServiceTier, EncodeOptions,
+    EncodedResponsesRequest, EpochSnapshot, FallbackReason, FixedClock, ImageDetail,
+    ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver, InMemoryImagePayloadResolver,
+    RequestReplayStrategy, RetryPolicy, encode_azure_responses_request,
     encode_azure_responses_request_with_options,
 };
 use oms_provider_support::media::MAX_INLINE_IMAGE_BYTES;
@@ -2218,5 +2220,183 @@ async fn provider_stream_turn_surfaces_http_and_stream_rejections_as_structured_
         other => {
             panic!("expected SdkError::ProviderRejected for stream context overflow, got {other:?}")
         }
+    }
+}
+
+fn text_block(text: &str) -> ContentBlock {
+    ContentBlock::Text {
+        text: text.to_owned(),
+    }
+}
+
+/// The plan after a reply to `encoded`, which was the request of `plan`.
+fn next_plan(plan: &ProviderRequestPlan, encoded: &EncodedResponsesRequest) -> ProviderRequestPlan {
+    let mut next = plan.clone();
+    let reply_id = u64::try_from(plan.messages.len()).unwrap() + 1;
+    next.messages.extend([
+        CanonicalMessage {
+            role: MessageRole::Assistant,
+            ..user_message(reply_id, vec![text_block("Done")])
+        },
+        user_message(reply_id + 1, vec![text_block("Next")]),
+    ]);
+    next.continuation = Some(Continuation {
+        connection_epoch: ConnectionEpoch::initial(),
+        remote_conversation_id: None,
+        previous_response_id: Some("resp_previous".to_owned()),
+        acknowledged_input: encoded.covered_entries.clone(),
+        projection_digest: encoded.next_projection_digest.clone(),
+        delivered_injection_ids: Some(BTreeSet::new()),
+        expires_at_unix_ms: None,
+    });
+    next
+}
+
+#[tokio::test]
+async fn a_fallback_does_not_renew_the_retry_budget() {
+    let config = sample_config().with_reasoning_effort(AzureReasoningEffort::High);
+    let first_plan = simple_text_plan("Ask");
+    let first = encode_azure_responses_request(&config, &first_plan, 1).unwrap();
+    let plan = next_plan(&first_plan, &first);
+    // One wait of the time that the server asks for uses up the whole budget.
+    let policy = fast_retry_policy().with_max_total_wait(Duration::from_millis(40));
+    let busy = r#"{"error":{"code":"server_error","message":"busy"}}"#;
+
+    for code in ["previous_response_not_found", "invalid_encrypted_content"] {
+        let refusal = json!({"error": {"code": code, "message": "refused"}}).to_string();
+        let broker = Arc::new(QueuedStreamBroker::default());
+        broker.push_body(503, &[("retry-after-ms", "40")], busy);
+        broker.push_body(400, &[], &refusal);
+        broker.push_body(503, &[("retry-after-ms", "40")], busy);
+        broker.push_body(200, &[], &sse_text_response("resp_late", "Too late"));
+        let provider = AzureOpenAiResponsesProvider::new(config.clone(), broker.clone())
+            .unwrap()
+            .with_retry_policy(policy);
+
+        let (tx, _rx) = mpsc::channel(16);
+        let error = provider
+            .stream_turn_typed(plan.clone(), tx)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, AzureError::HttpStatus { status: 503, .. }),
+            "code={code} got={error:?}"
+        );
+        assert_eq!(broker.request_count(), 3, "code={code}");
+    }
+}
+
+#[tokio::test]
+async fn an_error_that_no_retry_can_fix_is_final() {
+    for (status, code) in [
+        (400, "context_length_exceeded"),
+        (429, "insufficient_quota"),
+    ] {
+        let body = json!({"error": {"code": code, "message": "limit"}}).to_string();
+        let broker = Arc::new(QueuedStreamBroker::default());
+        broker.push_body(status, &[("x-should-retry", "true")], &body);
+        broker.push_body(200, &[], &sse_text_response("resp_retry", "Retried"));
+        let provider = AzureOpenAiResponsesProvider::new(sample_config(), broker.clone())
+            .unwrap()
+            .with_retry_policy(fast_retry_policy());
+
+        let (tx, _rx) = mpsc::channel(16);
+        let error = provider
+            .stream_turn_typed(simple_text_plan("Ask"), tx)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                AzureError::HttpStatus {
+                    retryable: false,
+                    ..
+                }
+            ),
+            "code={code} got={error:?}"
+        );
+        assert_eq!(broker.request_count(), 1, "code={code}");
+    }
+}
+
+#[test]
+fn an_image_that_became_available_replaces_its_placeholder() {
+    let png = b"\x89PNG\r\n\x1a\nlate".to_vec();
+    let late_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&png));
+    let lost_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(b"lost"));
+    let without_images = InMemoryImagePayloadResolver::new();
+    let mut with_image = InMemoryImagePayloadResolver::new();
+    with_image.insert(late_ref.clone(), png);
+
+    let images: Vec<ContentBlock> = [late_ref, lost_ref]
+        .into_iter()
+        .map(|blob_ref| ContentBlock::ImageRef {
+            blob_ref,
+            media_type: "image/png".to_owned(),
+        })
+        .collect();
+    let call = ToolCallSpec {
+        logical_call_id: LogicalCallId::new(1),
+        provider_call_id: Some(ProviderCallId::new("call_1").unwrap()),
+        provider_item_id: None,
+        execution_owner: ExecutionOwner::Host,
+        tool_name: "screenshot".to_owned(),
+        arguments_json: json!({}),
+    };
+    let result = ToolResultBlock {
+        logical_call_id: call.logical_call_id,
+        provider_call_id: call.provider_call_id.clone(),
+        provider_item_id: None,
+        tool_name: call.tool_name.clone(),
+        outcome: ToolOutcome::Completed {
+            output: ToolOutput {
+                content_blocks: images.clone(),
+                details_json: Value::Null,
+                is_error: false,
+                artifacts: Vec::new(),
+            },
+        },
+    };
+    let user_images = vec![user_message(1, images)];
+    let tool_images = vec![
+        user_message(1, vec![text_block("Look")]),
+        CanonicalMessage {
+            role: MessageRole::Assistant,
+            ..user_message(2, vec![ContentBlock::ToolCall(call)])
+        },
+        CanonicalMessage {
+            role: MessageRole::Tool,
+            ..user_message(3, vec![ContentBlock::ToolResult(result)])
+        },
+    ];
+    let config = sample_config();
+    let encode = |plan: &ProviderRequestPlan, options: &EncodeOptions<'_>| {
+        encode_azure_responses_request_with_options(&config, plan, options).unwrap()
+    };
+    let changed = RequestReplayStrategy::CanonicalFullHistoryFallback {
+        reason: FallbackReason::ProjectionDigestMismatch,
+    };
+
+    for messages in [user_images, tool_images] {
+        let first_plan = basic_plan(messages);
+        let first = encode(&first_plan, &EncodeOptions::new(1));
+        let second_plan = next_plan(&first_plan, &first);
+
+        let still_missing = EncodeOptions::new(1).with_image_resolver(&without_images);
+        let unchanged = encode(&second_plan, &still_missing);
+        assert_eq!(unchanged.strategy, RequestReplayStrategy::Continuation);
+
+        let available = EncodeOptions::new(1).with_image_resolver(&with_image);
+        let second = encode(&second_plan, &available);
+        assert_eq!(second.strategy, changed);
+        assert!(second.body.to_string().contains("data:image/png;base64,"));
+
+        let third_plan = next_plan(&second_plan, &second);
+        let third = encode(&third_plan, &available);
+        assert_eq!(third.strategy, RequestReplayStrategy::Continuation);
+        assert!(!third.body.to_string().contains("data:image/png;base64,"));
+
+        let other_detail = available.with_image_detail(ImageDetail::High);
+        assert_eq!(encode(&third_plan, &other_detail).strategy, changed);
     }
 }
