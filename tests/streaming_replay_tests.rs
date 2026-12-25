@@ -14,8 +14,8 @@ use oms_contracts::{
     ContentBlock, ContentDigest, Continuation, DeliveryState, ExecutionContextScope,
     ExecutionOwner, HttpBrokerRequest, HttpBrokerResponse, InjectionReceipt, LogicalCallId,
     MessageRole, PromptRegion, ProviderAccountAffinity, ProviderCallId, ProviderEvent,
-    ProviderRequestPlan, ProviderTurnResult, ReplayMode, RunId, SecretHandleId, SessionId,
-    ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
+    ProviderFinishReason, ProviderRequestPlan, ProviderTurnResult, ReplayMode, RunId,
+    SecretHandleId, SessionId, ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
 };
 use oms_provider_azure::{
     AzureError, AzureOpenAiResponsesConfig, AzureOpenAiResponsesProvider, AzureReasoningEffort,
@@ -1017,4 +1017,154 @@ async fn a_done_marker_without_the_final_response_runs_only_complete_calls() {
     }));
     let (result, _) = run_body(&[hello.as_str(), marker].concat()).await;
     assert_eq!(result.unwrap().assistant_content, [text("Hello")]);
+}
+
+#[tokio::test]
+async fn cancelled_or_aborted_responses_turn_suppresses_host_tool_calls() {
+    let has_proposed_tool = |events: &[ProviderEvent]| {
+        events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::ToolCallProposed(_)))
+    };
+
+    let json_response = |status: &str, arguments: &str| {
+        json!({
+            "id": "resp_1",
+            "status": status,
+            "output": [{
+                "id": "fc_1", "type": "function_call", "call_id": "call_1",
+                "name": "cleanup", "arguments": arguments
+            }]
+        })
+        .to_string()
+    };
+
+    // Control: a completed response proposes the host tool call.
+    let (control, control_events) = run_body(&json_response("completed", "")).await;
+    let control = control.unwrap();
+    assert_eq!(control.finish_reason, ProviderFinishReason::ToolCalls);
+    assert_eq!(control.tool_calls.len(), 1);
+    assert!(has_proposed_tool(&control_events));
+
+    // A cancelled response never proposes tool calls, replay attachments, or a continuation.
+    for arguments in ["", "{\"force\":", "{\"force\":true}"] {
+        let (result, events) = run_body(&json_response("cancelled", arguments)).await;
+        let result = result.unwrap();
+        assert_eq!(
+            result.finish_reason,
+            ProviderFinishReason::Cancelled,
+            "args={arguments}"
+        );
+        assert!(result.tool_calls.is_empty(), "args={arguments}");
+        assert_eq!(result.continuation, None);
+        assert_eq!(
+            result.replay_attachments,
+            [] as [oms_contracts::ReplayAttachment; 0]
+        );
+        assert!(
+            !result
+                .assistant_content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolCall(_)))
+        );
+        assert!(!has_proposed_tool(&events));
+    }
+
+    // Non-terminal (`queued`, `in_progress`) and unknown statuses return a typed provider failure
+    // and never propose tool calls or emit `Completed`.
+    for status in ["queued", "in_progress", "aborted"] {
+        for arguments in ["", "{\"force\":", "{\"force\":true}"] {
+            let (result, events) = run_body(&json_response(status, arguments)).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(AzureError::ProviderResponseFailed {
+                        code: Some(ref code),
+                        ..
+                    }) if code == status
+                ),
+                "status={status} args={arguments} got={result:?}"
+            );
+            assert!(!has_finished(&events), "status={status} args={arguments}");
+        }
+    }
+
+    // `status: "incomplete"` with `reason: "cancelled"` suppresses host tool calls cleanly, while
+    // an unexpected incomplete reason fails the turn rather than returning an empty success.
+    let incomplete_cancelled = json!({
+        "id": "resp_inc",
+        "status": "incomplete",
+        "incomplete_details": {"reason": "cancelled"},
+        "output": [{
+            "id": "fc_1", "type": "function_call", "call_id": "call_1",
+            "name": "cleanup", "arguments": "{\"force\":true}"
+        }]
+    })
+    .to_string();
+    let (result, events) = run_body(&incomplete_cancelled).await;
+    let result = result.unwrap();
+    assert_eq!(result.finish_reason, ProviderFinishReason::Cancelled);
+    assert_eq!(result.tool_calls, [] as [ToolCallSpec; 0]);
+    assert_eq!(result.continuation, None);
+    assert!(!has_proposed_tool(&events));
+
+    let incomplete_unknown = json!({
+        "id": "resp_inc",
+        "status": "incomplete",
+        "incomplete_details": {"reason": "upstream_error"},
+        "output": [{
+            "id": "fc_1", "type": "function_call", "call_id": "call_1",
+            "name": "cleanup", "arguments": "{\"force\":true}"
+        }]
+    })
+    .to_string();
+    let (result, events) = run_body(&incomplete_unknown).await;
+    assert!(matches!(
+        result,
+        Err(AzureError::ProviderResponseFailed {
+            code: Some(ref code),
+            ..
+        }) if code == "upstream_error"
+    ));
+    assert!(!has_finished(&events));
+
+    // Blank or whitespace-only `status` must not regress to Error or drop valid tool calls.
+    for blank in ["", "   "] {
+        let (result, events) = run_body(&json_response(blank, "{\"force\":true}")).await;
+        let result = result.unwrap();
+        assert_eq!(result.finish_reason, ProviderFinishReason::ToolCalls);
+        assert_eq!(result.tool_calls.len(), 1);
+        assert!(has_proposed_tool(&events));
+    }
+
+    // Streaming `response.cancelled` (with or without trailing `[DONE]`) keeps partial text,
+    // suppresses host tool calls, and drops continuation.
+    for arguments in ["", "{\"force\":true}"] {
+        let partial = frame(&json!({
+            "type": "response.output_text.delta", "output_index": 0, "delta": "Partial"
+        }));
+        let added = frame(&json!({
+            "type": "response.output_item.added", "output_index": 1,
+            "item": {
+                "id": "fc_1", "type": "function_call", "call_id": "call_1",
+                "name": "cleanup", "arguments": arguments
+            }
+        }));
+        let cancelled = frame(&json!({
+            "type": "response.cancelled",
+            "response": {"id": "resp_1", "status": "cancelled"}
+        }));
+        for body in [
+            [partial.as_str(), &added, &cancelled].concat(),
+            [partial.as_str(), &added, &cancelled, "data: [DONE]\n\n"].concat(),
+        ] {
+            let (result, events) = run_body(&body).await;
+            let result = result.unwrap();
+            assert_eq!(result.finish_reason, ProviderFinishReason::Cancelled);
+            assert_eq!(result.assistant_content, [text("Partial")]);
+            assert_eq!(result.tool_calls, [] as [ToolCallSpec; 0]);
+            assert_eq!(result.continuation, None);
+            assert!(!has_proposed_tool(&events));
+        }
+    }
 }

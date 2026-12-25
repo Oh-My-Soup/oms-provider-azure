@@ -50,62 +50,63 @@ pub(super) async fn finalize_turn(
     let usage = acc.usage.unwrap_or_default();
     let has_usage = acc.usage.is_some();
 
-    // A refused or filtered turn never proposes tool calls and returns no content,
-    // replay attachments or continuation.
-    let is_content_filter = acc.incomplete_reason.as_deref() == Some("content_filter")
-        || acc.status.as_deref() == Some("content_filter");
+    let normal_end = match classify_response_end(
+        acc.status.as_deref(),
+        acc.incomplete_reason.as_deref(),
+        acc.had_refusal,
+    ) {
+        ResponseEnd::ContentFilter => {
+            return finish_isolated_refusal(&mut acc, true, usage, has_usage, event_tx).await;
+        }
+        ResponseEnd::Refusal => {
+            return finish_isolated_refusal(&mut acc, false, usage, has_usage, event_tx).await;
+        }
+        ResponseEnd::Cancelled => {
+            // A cancelled turn never proposes tool calls, produces replay attachments,
+            // or establishes a continuation.
+            let mut assistant_content: Vec<ContentBlock> = Vec::new();
+            for item_state in acc.items.into_values() {
+                match item_state {
+                    OutputItemState::Text { text } if !text.is_empty() => {
+                        assistant_content.push(ContentBlock::Text { text });
+                    }
+                    OutputItemState::Reasoning {
+                        text, signature, ..
+                    } if !text.is_empty() || signature.is_some() => {
+                        assistant_content.push(ContentBlock::Reasoning { text, signature });
+                    }
+                    OutputItemState::Text { .. }
+                    | OutputItemState::Reasoning { .. }
+                    | OutputItemState::FunctionCall(_)
+                    | OutputItemState::ProviderCall { .. } => {}
+                }
+            }
 
-    if is_content_filter || acc.had_refusal {
-        if !acc.refusal_emitted {
-            acc.refusal_emitted = true;
-            let buffered = std::mem::take(&mut acc.refusal_buf);
-            let (provider_code, message) = if is_content_filter {
-                let msg = if buffered.trim().is_empty() {
-                    "Azure OpenAI Responses turn isolated due to content_filter".to_owned()
-                } else {
-                    buffered
-                };
-                (Some("content_filter".to_owned()), msg)
-            } else {
-                let msg = if buffered.trim().is_empty() {
-                    "Azure OpenAI Responses turn ended with refusal".to_owned()
-                } else {
-                    buffered
-                };
-                (Some("refusal".to_owned()), msg)
+            if has_usage {
+                send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+            }
+
+            let result = ProviderTurnResult {
+                response_id: acc.response_id,
+                assistant_content,
+                tool_calls: Vec::new(),
+                finish_reason: ProviderFinishReason::Cancelled,
+                usage,
+                replay_attachments: Vec::new(),
+                continuation: None,
             };
-            send_event(
-                event_tx,
-                ProviderEvent::RefusalDiagnostic {
-                    message,
-                    provider_code,
-                },
-            )
-            .await?;
+            send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
+            return Ok(result);
         }
-
-        if has_usage {
-            send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+        ResponseEnd::UnexpectedStatus {
+            status,
+            incomplete_reason,
+        } => {
+            return Err(unexpected_status_error(status, incomplete_reason));
         }
-
-        let finish_reason = if is_content_filter {
-            ProviderFinishReason::ContentFilter
-        } else {
-            ProviderFinishReason::Refusal
-        };
-
-        let result = ProviderTurnResult {
-            response_id: acc.response_id,
-            assistant_content: Vec::new(),
-            tool_calls: Vec::new(),
-            finish_reason,
-            usage,
-            replay_attachments: Vec::new(),
-            continuation: None,
-        };
-        send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
-        return Ok(result);
-    }
+        ResponseEnd::Complete => NormalEnd::Complete,
+        ResponseEnd::TokenLimit => NormalEnd::TokenLimit,
+    };
 
     // RFC-0001 B4 / Scenario 2: Validate native `call_id` correlation across the ENTIRE
     // host-owned batch BEFORE emitting ANY `ToolCallProposed` or `Completed` event.
@@ -115,7 +116,7 @@ pub(super) async fn finalize_turn(
     let unconfirmed_items = if acc.lacks_final_response {
         acc.items.len()
     } else {
-        usize::from(acc.status.as_deref() == Some("incomplete") || acc.incomplete_reason.is_some())
+        usize::from(normal_end == NormalEnd::TokenLimit)
     };
     for item in acc.items.values().rev().take(unconfirmed_items) {
         if let OutputItemState::FunctionCall(fc) = item {
@@ -280,12 +281,7 @@ pub(super) async fn finalize_turn(
         send_event(event_tx, ProviderEvent::ContinuationUpdated(cont.clone())).await?;
     }
 
-    let finish_reason = determine_finish_reason(
-        has_host_tool_calls,
-        acc.status.as_deref(),
-        acc.incomplete_reason.as_deref(),
-        acc.had_refusal,
-    );
+    let finish_reason = determine_finish_reason(has_host_tool_calls, normal_end);
 
     let result = ProviderTurnResult {
         response_id: acc.response_id,
@@ -455,28 +451,163 @@ pub fn build_replay_attachments(
     Ok(attachments)
 }
 
-fn determine_finish_reason(
-    has_host_tool_calls: bool,
-    status: Option<&str>,
-    incomplete_reason: Option<&str>,
+/// Isolated terminal finish for refusal or `content_filter`: never proposes tool calls and
+/// returns no assistant content, replay attachments, or continuation.
+async fn finish_isolated_refusal(
+    acc: &mut StreamAccumulator,
+    is_content_filter: bool,
+    usage: oms_contracts::TokenUsage,
+    has_usage: bool,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+) -> Result<ProviderTurnResult, AzureError> {
+    if !acc.refusal_emitted {
+        acc.refusal_emitted = true;
+        let buffered = std::mem::take(&mut acc.refusal_buf);
+        let (provider_code, message) = if is_content_filter {
+            let msg = if buffered.trim().is_empty() {
+                "Azure OpenAI Responses turn isolated due to content_filter".to_owned()
+            } else {
+                buffered
+            };
+            (Some("content_filter".to_owned()), msg)
+        } else {
+            let msg = if buffered.trim().is_empty() {
+                "Azure OpenAI Responses turn ended with refusal".to_owned()
+            } else {
+                buffered
+            };
+            (Some("refusal".to_owned()), msg)
+        };
+        send_event(
+            event_tx,
+            ProviderEvent::RefusalDiagnostic {
+                message,
+                provider_code,
+            },
+        )
+        .await?;
+    }
+
+    if has_usage {
+        send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+    }
+
+    let finish_reason = if is_content_filter {
+        ProviderFinishReason::ContentFilter
+    } else {
+        ProviderFinishReason::Refusal
+    };
+
+    let result = ProviderTurnResult {
+        response_id: acc.response_id.take(),
+        assistant_content: Vec::new(),
+        tool_calls: Vec::new(),
+        finish_reason,
+        usage,
+        replay_attachments: Vec::new(),
+        continuation: None,
+    };
+    send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
+    Ok(result)
+}
+
+/// Normalized terminal disposition derived once from `response.status`,
+/// `response.incomplete_details.reason`, and refusal flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponseEnd<'a> {
+    Complete,
+    TokenLimit,
+    ContentFilter,
+    Refusal,
+    Cancelled,
+    UnexpectedStatus {
+        status: Option<&'a str>,
+        incomplete_reason: Option<&'a str>,
+    },
+}
+
+/// Normal turn endings after refusal, cancellation, and unexpected-status errors are handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NormalEnd {
+    Complete,
+    TokenLimit,
+}
+
+fn classify_response_end<'a>(
+    status: Option<&'a str>,
+    incomplete_reason: Option<&'a str>,
     had_refusal: bool,
-) -> ProviderFinishReason {
-    if incomplete_reason == Some("content_filter") || status == Some("content_filter") {
-        return ProviderFinishReason::ContentFilter;
+) -> ResponseEnd<'a> {
+    if status == Some("content_filter") || incomplete_reason == Some("content_filter") {
+        return ResponseEnd::ContentFilter;
     }
     if had_refusal {
-        return ProviderFinishReason::Refusal;
+        return ResponseEnd::Refusal;
     }
+    if status == Some("cancelled") || incomplete_reason == Some("cancelled") {
+        return ResponseEnd::Cancelled;
+    }
+    match status {
+        Some("completed") | None => match incomplete_reason {
+            None => ResponseEnd::Complete,
+            Some("max_output_tokens") => ResponseEnd::TokenLimit,
+            Some(_) => ResponseEnd::UnexpectedStatus {
+                status,
+                incomplete_reason,
+            },
+        },
+        Some("incomplete") => match incomplete_reason {
+            None | Some("max_output_tokens") => ResponseEnd::TokenLimit,
+            Some(_) => ResponseEnd::UnexpectedStatus {
+                status,
+                incomplete_reason,
+            },
+        },
+        Some(_) => ResponseEnd::UnexpectedStatus {
+            status,
+            incomplete_reason,
+        },
+    }
+}
+
+/// Convert a non-terminal (`queued`, `in_progress`) or unknown Responses status/reason into a
+/// typed failure so the caller never adopts an empty or aborted turn as a completed reply.
+fn unexpected_status_error(status: Option<&str>, incomplete_reason: Option<&str>) -> AzureError {
+    match (status, incomplete_reason) {
+        (Some("incomplete"), Some(reason)) => AzureError::ProviderResponseFailed {
+            code: Some(scrub_error_label(reason)),
+            message: scrub_error_message(&format!(
+                "Azure OpenAI response ended incomplete with unexpected reason `{reason}`"
+            )),
+        },
+        (Some(st), _) => AzureError::ProviderResponseFailed {
+            code: Some(scrub_error_label(st)),
+            message: scrub_error_message(&format!(
+                "Azure OpenAI response ended with non-terminal or unexpected status `{st}`"
+            )),
+        },
+        (None, Some(reason)) => AzureError::ProviderResponseFailed {
+            code: Some(scrub_error_label(reason)),
+            message: scrub_error_message(&format!(
+                "Azure OpenAI response ended with unexpected incomplete reason `{reason}`"
+            )),
+        },
+        (None, None) => AzureError::ProviderResponseFailed {
+            code: None,
+            message: "Azure OpenAI response ended with unexpected status".to_owned(),
+        },
+    }
+}
+
+const fn determine_finish_reason(
+    has_host_tool_calls: bool,
+    normal_end: NormalEnd,
+) -> ProviderFinishReason {
     if has_host_tool_calls {
         return ProviderFinishReason::ToolCalls;
     }
-    if let Some(st) = status {
-        match st {
-            "incomplete" => return ProviderFinishReason::Length,
-            "cancelled" => return ProviderFinishReason::Cancelled,
-            "failed" => return ProviderFinishReason::Error,
-            _ => {}
-        }
+    match normal_end {
+        NormalEnd::Complete => ProviderFinishReason::Stop,
+        NormalEnd::TokenLimit => ProviderFinishReason::Length,
     }
-    ProviderFinishReason::Stop
 }
