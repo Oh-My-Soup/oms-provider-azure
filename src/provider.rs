@@ -13,24 +13,33 @@ use std::{
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ConnectionEpoch, CredentialScope, HttpBrokerRequest, LogicalCallId, ProjectionConstraints,
-    ProviderEvent, ProviderRequestPlan, ProviderTurnResult, ReplayMode,
+    ConnectionEpoch, CredentialScope, HttpBrokerRequest, LogicalCallId, ModelRequestOptions,
+    ProjectionConstraints, ProviderEvent, ProviderRequestEnvelope, ProviderRequestPlan,
+    ProviderTurnResult, ReplayMode,
 };
-use oms_provider_support::{ProjectionOutline, ResponseBody, estimate_plan_tokens};
-use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
+use oms_provider_support::{
+    ImageDetail, ImagePayloadResolver, ProjectionOutline, ResponseBody, RetryPolicy,
+    estimate_plan_tokens,
+    retry::{
+        EventGate, PendingTurnCommit, PreDeltaAttemptOutcome, PreDeltaRetryError,
+        RetryableHttpOutcome, TokioRetrySleeper, TurnAckTracker, classify_http_response,
+        classify_turn_completion, is_retryable_sdk_error, run_pre_delta_turn,
+    },
+};
+use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::mpsc;
 
 use crate::{
     config::{
-        AzureOpenAiResponsesConfig, Clock, EpochProvider, LogicalCallIdAllocator, PROVIDER_ID,
-        PROVIDER_MODULE_ID, StaticEpochProvider, SystemClock,
+        AzureOpenAiResponsesConfig, Clock, EpochProvider, EpochSnapshot, LogicalCallIdAllocator,
+        PROVIDER_ID, PROVIDER_MODULE_ID, StaticEpochProvider, SystemClock,
     },
     encode::{
         ContributionResolver, EncodeOptions, EncodedResponsesRequest, RequestReplayStrategy,
         effective_model, encode_azure_responses_request_with_options,
     },
-    error::{AzureError, ERROR_FORMAT, names_lost_response},
-    parse::{ParseContext, parse_response},
+    error::{AzureError, ERROR_FORMAT, classify_azure_stream_error, names_lost_response},
+    parse::{ParseContext, parse_response_gated, race_receiver_closed},
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
 };
 
@@ -47,6 +56,8 @@ pub struct AzureOpenAiResponsesProvider {
     epoch_provider: Arc<dyn EpochProvider>,
     clock: Arc<dyn Clock>,
     contribution_resolver: Option<Arc<dyn ContributionResolver>>,
+    image_resolver: Option<Arc<dyn ImagePayloadResolver>>,
+    image_detail: Option<ImageDetail>,
     replay_store: Arc<dyn ReplayPayloadStore>,
     /// The server refused to return encrypted reasoning, so later requests do not ask for it.
     no_encrypted_reasoning: AtomicBool,
@@ -82,6 +93,8 @@ impl AzureOpenAiResponsesProvider {
             epoch_provider: Arc::new(StaticEpochProvider::default()),
             clock: Arc::new(SystemClock),
             contribution_resolver: None,
+            image_resolver: None,
+            image_detail: None,
             replay_store: Arc::new(InMemoryReplayPayloadStore::new()),
             no_encrypted_reasoning: AtomicBool::new(false),
             connection_epoch: AtomicU64::new(ConnectionEpoch::initial().as_u64()),
@@ -106,6 +119,30 @@ impl AzureOpenAiResponsesProvider {
     pub fn with_contribution_resolver(mut self, resolver: Arc<dyn ContributionResolver>) -> Self {
         self.contribution_resolver = Some(resolver);
         self
+    }
+
+    /// Supply an [`ImagePayloadResolver`] used to validate and inline-encode canonical
+    /// [`oms_contracts::ContentBlock::ImageRef`] blocks as native `input_image` data URIs.
+    pub fn with_image_resolver(mut self, resolver: Arc<dyn ImagePayloadResolver>) -> Self {
+        self.image_resolver = Some(resolver);
+        self
+    }
+
+    /// Supply an optional [`ImageDetail`] hint forwarded on encoded `input_image` blocks.
+    pub const fn with_image_detail(mut self, detail: ImageDetail) -> Self {
+        self.image_detail = Some(detail);
+        self
+    }
+
+    /// Override the bounded pre-delta transient HTTP and empty-completion [`RetryPolicy`].
+    pub const fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.config.retry_policy = retry_policy;
+        self
+    }
+
+    /// Return the active bounded pre-delta [`RetryPolicy`].
+    pub const fn retry_policy(&self) -> RetryPolicy {
+        self.config.retry_policy
     }
 
     /// Supply the store for replay payloads, such as encrypted reasoning items. The default store
@@ -168,6 +205,15 @@ impl AzureOpenAiResponsesProvider {
         encoded: &EncodedResponsesRequest,
         plan: &ProviderRequestPlan,
     ) -> Result<HttpBrokerRequest, AzureError> {
+        self.build_http_request_with_epochs(encoded, plan, self.epoch_provider.current_epochs())
+    }
+
+    fn build_http_request_with_epochs(
+        &self,
+        encoded: &EncodedResponsesRequest,
+        plan: &ProviderRequestPlan,
+        epochs: EpochSnapshot,
+    ) -> Result<HttpBrokerRequest, AzureError> {
         let body_bytes = encoded.body_bytes()?;
 
         let mut headers = BTreeMap::new();
@@ -186,8 +232,6 @@ impl AzureOpenAiResponsesProvider {
                 routing_key.as_str().to_owned(),
             );
         }
-
-        let epochs = self.epoch_provider.current_epochs();
 
         Ok(HttpBrokerRequest {
             method: "POST".to_owned(),
@@ -252,33 +296,71 @@ impl AzureOpenAiResponsesProvider {
     /// eviction (`404` or `400` with `previous_response_not_found`), retrying once with
     /// full canonical history and zero `previous_response_id`.
     ///
-    /// Events are sent as the response arrives. When the server refuses encrypted reasoning, the
-    /// request is sent once more without it.
+    /// Applies bounded pre-delta transient HTTP retry (`408`/`424`/`429`/`500`/`502`/`503`/
+    /// `504`/`529` and `Retry-After`) and benign empty-completion retry ONLY before any
+    /// observable assistant delta is emitted (`R9`, `R13`). Events are sent as the response
+    /// arrives. When the server refuses encrypted reasoning, the request is sent once more
+    /// without it.
     pub async fn stream_turn_typed(
         &self,
         plan: ProviderRequestPlan,
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, AzureError> {
+        self.stream_turn_with_options_typed(plan, ModelRequestOptions::default(), event_tx)
+            .await
+    }
+
+    /// Execute a streaming provider turn with additive [`ModelRequestOptions`]
+    /// (`ServiceTier`, `CacheRetention`, `SamplingParams`) returning the strongly typed
+    /// [`AzureError`].
+    pub async fn stream_turn_with_options_typed(
+        &self,
+        plan: ProviderRequestPlan,
+        request_options: ModelRequestOptions,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, AzureError> {
+        request_options.validate()?;
         let connection_epoch = self.connection_epoch();
+        // Snapshot epochs ONCE at turn start so policy/lease changes during backoff fail closed
+        // with StaleEpoch at the broker instead of silently re-authorizing a retry (RFC-0001 §4.3).
+        let epochs = self.epoch_provider.current_epochs();
+        let ack_tracker = TurnAckTracker::new();
         let mut lost_response = false;
         let mut omit_reasoning = self.no_encrypted_reasoning.load(Ordering::Relaxed);
         let mut include_was_rejected = false;
 
         loop {
+            if event_tx.is_closed() {
+                return Err(AzureError::StreamReceiverClosed);
+            }
             let mut options = EncodeOptions::new(self.clock.now_unix_ms())
                 .with_connection_epoch(connection_epoch)
-                .with_force_full_history_fallback(lost_response);
+                .with_force_full_history_fallback(lost_response)
+                .with_request_options(&request_options);
             if !omit_reasoning {
                 options = options.with_replay_store(self.replay_store.as_ref());
             }
             if let Some(resolver) = &self.contribution_resolver {
                 options = options.with_contribution_resolver(resolver.as_ref());
             }
+            if let Some(resolver) = &self.image_resolver {
+                options = options.with_image_resolver(resolver.as_ref());
+            }
+            if let Some(detail) = self.image_detail {
+                options = options.with_image_detail(detail);
+            }
             let encoded =
                 encode_azure_responses_request_with_options(&self.config, &plan, &options)?;
 
-            let error = match self
-                .send_encoded(&encoded, &plan, connection_epoch, &event_tx)
+            let attempt_err = match self
+                .send_encoded_with_retry(
+                    &encoded,
+                    &plan,
+                    connection_epoch,
+                    epochs,
+                    &ack_tracker,
+                    &event_tx,
+                )
                 .await
             {
                 Ok(result) => {
@@ -287,40 +369,170 @@ impl AzureOpenAiResponsesProvider {
                     }
                     return Ok(result);
                 }
-                Err(error) => error,
+                Err(attempt_err) => attempt_err,
             };
 
-            // Each case changes the next request so that the case cannot occur again.
-            if encoded.strategy == RequestReplayStrategy::Continuation && error.is_lost_response() {
+            // Each case changes the next request so that the case cannot occur again,
+            // and never replays after any observable assistant delta was already emitted (R9/R13).
+            if !attempt_err.emitted_any_delta()
+                && encoded.strategy == RequestReplayStrategy::Continuation
+                && attempt_err.error().is_lost_response()
+            {
                 lost_response = true;
-            } else if encoded.uses_encrypted_reasoning() && error.is_rejected_reasoning() {
+            } else if !attempt_err.emitted_any_delta()
+                && encoded.uses_encrypted_reasoning()
+                && attempt_err.error().is_rejected_reasoning()
+            {
                 omit_reasoning = true;
                 include_was_rejected = encoded.verbatim_input.is_empty();
             } else {
-                return Err(error);
+                return Err(attempt_err.into_error());
             }
         }
     }
 
-    async fn send_encoded(
+    async fn send_encoded_with_retry(
         &self,
         encoded: &EncodedResponsesRequest,
         plan: &ProviderRequestPlan,
         connection_epoch: ConnectionEpoch,
+        epochs: EpochSnapshot,
+        ack_tracker: &TurnAckTracker,
         event_tx: &mpsc::Sender<ProviderEvent>,
-    ) -> Result<ProviderTurnResult, AzureError> {
-        let http_req = self.build_http_request(encoded, plan)?;
-        let body = ResponseBody::new(self.http_broker.execute_http_stream(http_req).await?);
+    ) -> Result<ProviderTurnResult, AttemptError> {
+        if event_tx.is_closed() {
+            return Err(AttemptError::BeforeOutput(AzureError::StreamReceiverClosed));
+        }
+        let retry_policy = self.config.retry_policy;
+        let cancel = CancelSignal::never();
 
-        let status = body.status();
+        run_pre_delta_turn(
+            &retry_policy,
+            &cancel,
+            self.clock.as_ref(),
+            &TokioRetrySleeper,
+            event_tx,
+            |retry_err| match retry_err {
+                PreDeltaRetryError::Cancelled => {
+                    AttemptError::BeforeOutput(if event_tx.is_closed() {
+                        AzureError::StreamReceiverClosed
+                    } else {
+                        AzureError::Broker(SdkError::Cancelled(
+                            "Azure OpenAI Responses request cancelled during retry backoff"
+                                .to_owned(),
+                        ))
+                    })
+                }
+                PreDeltaRetryError::Attempt(attempt_err) => attempt_err,
+            },
+            |closed| AttemptError::BeforeOutput(AzureError::from(closed)),
+            |_attempt_num, _inner_ack| {
+                self.execute_single_attempt(
+                    encoded,
+                    plan,
+                    connection_epoch,
+                    epochs,
+                    event_tx,
+                    ack_tracker.clone(),
+                )
+            },
+        )
+        .await
+    }
+
+    async fn execute_single_attempt(
+        &self,
+        encoded: &EncodedResponsesRequest,
+        plan: &ProviderRequestPlan,
+        connection_epoch: ConnectionEpoch,
+        epochs: EpochSnapshot,
+        event_tx: &mpsc::Sender<ProviderEvent>,
+        ack_tracker: TurnAckTracker,
+    ) -> PreDeltaAttemptOutcome<PendingTurnCommit, AttemptError> {
+        if event_tx.is_closed() {
+            return PreDeltaAttemptOutcome::FatalError(AttemptError::BeforeOutput(
+                AzureError::StreamReceiverClosed,
+            ));
+        }
+
+        let http_req = match self.build_http_request_with_epochs(encoded, plan, epochs) {
+            Ok(req) => req,
+            Err(error) => {
+                return PreDeltaAttemptOutcome::FatalError(AttemptError::BeforeOutput(error));
+            }
+        };
+
+        let stream_resp =
+            match race_receiver_closed(self.http_broker.execute_http_stream(http_req), event_tx)
+                .await
+            {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(sdk_err)) => {
+                    if event_tx.is_closed() {
+                        return PreDeltaAttemptOutcome::FatalError(AttemptError::BeforeOutput(
+                            AzureError::StreamReceiverClosed,
+                        ));
+                    }
+                    // Never retry TimedOut (the request may still be running on Azure); only retry
+                    // pre-response ConnectionLost before any HTTP response headers arrive.
+                    let is_retryable = is_retryable_sdk_error(&sdk_err);
+                    let error = AttemptError::BeforeOutput(AzureError::Broker(sdk_err));
+                    return if is_retryable {
+                        PreDeltaAttemptOutcome::RetryableError {
+                            error,
+                            emitted_any_delta: false,
+                            retry_after: None,
+                        }
+                    } else {
+                        PreDeltaAttemptOutcome::FatalError(error)
+                    };
+                }
+                Err(error) => {
+                    return PreDeltaAttemptOutcome::FatalError(AttemptError::BeforeOutput(error));
+                }
+            };
+
+        let status = stream_resp.status;
         if !(200..300).contains(&status) {
-            let (provider_code, body_excerpt) =
-                ERROR_FORMAT.read_http_error(&body.read_error_body().await);
-            return Err(AzureError::HttpStatus {
+            if event_tx.is_closed() {
+                return PreDeltaAttemptOutcome::FatalError(AttemptError::BeforeOutput(
+                    AzureError::StreamReceiverClosed,
+                ));
+            }
+            let classification =
+                classify_http_response(status, &stream_resp.headers, self.clock.now_unix_ms());
+            let body = ResponseBody::new(stream_resp);
+            let error_bytes = match race_receiver_closed(body.read_error_body(), event_tx).await {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    return PreDeltaAttemptOutcome::FatalError(AttemptError::BeforeOutput(error));
+                }
+            };
+            if event_tx.is_closed() {
+                return PreDeltaAttemptOutcome::FatalError(AttemptError::BeforeOutput(
+                    AzureError::StreamReceiverClosed,
+                ));
+            }
+            let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&error_bytes);
+            let error = AttemptError::BeforeOutput(AzureError::HttpStatus {
                 status,
                 provider_code,
                 body_excerpt,
+                retryable: classification.is_retryable(),
+                retry_after: classification.retry_after(),
             });
+            return match classification {
+                RetryableHttpOutcome::Retryable { retry_after, .. } => {
+                    PreDeltaAttemptOutcome::RetryableError {
+                        error,
+                        emitted_any_delta: false,
+                        retry_after,
+                    }
+                }
+                RetryableHttpOutcome::NonRetryable { .. } | RetryableHttpOutcome::Success => {
+                    PreDeltaAttemptOutcome::FatalError(error)
+                }
+            };
         }
 
         let parse_ctx = ParseContext {
@@ -333,14 +545,99 @@ impl AzureOpenAiResponsesProvider {
             now_unix_ms: self.clock.now_unix_ms(),
             continuation_ttl_ms: self.config.continuation_ttl_ms,
         };
-        parse_response(
+        let body = ResponseBody::new(stream_resp);
+        let mut gate = EventGate::pre_delta_with_ack(event_tx, ack_tracker);
+        let parsed = parse_response_gated(
             body,
             &parse_ctx,
             &self.logical_call_ids,
             event_tx,
+            &mut gate,
             self.replay_store.as_ref(),
         )
-        .await
+        .await;
+        let emitted_any_delta = gate.emitted_any_delta();
+
+        match parsed {
+            Ok(result) => {
+                if event_tx.is_closed() {
+                    return PreDeltaAttemptOutcome::FatalError(AttemptError::from_parts(
+                        AzureError::StreamReceiverClosed,
+                        emitted_any_delta,
+                    ));
+                }
+                classify_turn_completion(result, gate)
+            }
+            Err(error) => {
+                if event_tx.is_closed() {
+                    return PreDeltaAttemptOutcome::FatalError(AttemptError::from_parts(
+                        AzureError::StreamReceiverClosed,
+                        emitted_any_delta,
+                    ));
+                }
+                let is_retryable = !emitted_any_delta && is_retryable_stream_error(&error);
+                let attempt_err = AttemptError::from_parts(error, emitted_any_delta);
+                if is_retryable {
+                    PreDeltaAttemptOutcome::RetryableError {
+                        error: attempt_err,
+                        emitted_any_delta: false,
+                        retry_after: None,
+                    }
+                } else {
+                    PreDeltaAttemptOutcome::FatalError(attempt_err)
+                }
+            }
+        }
+    }
+}
+
+enum AttemptError {
+    BeforeOutput(AzureError),
+    AfterOutput(AzureError),
+}
+
+impl AttemptError {
+    const fn from_parts(error: AzureError, emitted_any_delta: bool) -> Self {
+        if emitted_any_delta {
+            Self::AfterOutput(error)
+        } else {
+            Self::BeforeOutput(error)
+        }
+    }
+
+    const fn emitted_any_delta(&self) -> bool {
+        matches!(self, Self::AfterOutput(_))
+    }
+
+    const fn error(&self) -> &AzureError {
+        match self {
+            Self::BeforeOutput(error) | Self::AfterOutput(error) => error,
+        }
+    }
+
+    fn into_error(self) -> AzureError {
+        match self {
+            Self::BeforeOutput(error) | Self::AfterOutput(error) => error,
+        }
+    }
+}
+
+fn is_retryable_stream_error(error: &AzureError) -> bool {
+    match error {
+        AzureError::ProviderResponseFailed { code, .. } => {
+            classify_azure_stream_error(code.as_deref()).1
+        }
+        AzureError::MalformedNativeCorrelation { .. }
+        | AzureError::IdOverflow(_)
+        | AzureError::InvalidConfig(_)
+        | AzureError::HttpStatus { .. }
+        | AzureError::MalformedResponse(_)
+        | AzureError::Json(_)
+        | AzureError::UnresolvedContribution(_)
+        | AzureError::ImageEncode(_)
+        | AzureError::StreamReceiverClosed
+        | AzureError::Contract(_)
+        | AzureError::Broker(_) => false,
     }
 }
 
@@ -363,6 +660,16 @@ impl Provider for AzureOpenAiResponsesProvider {
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, SdkError> {
         self.stream_turn_typed(plan, event_tx)
+            .await
+            .map_err(SdkError::from)
+    }
+
+    async fn stream_turn_with_options(
+        &self,
+        envelope: ProviderRequestEnvelope,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, SdkError> {
+        self.stream_turn_with_options_typed(envelope.plan, envelope.options, event_tx)
             .await
             .map_err(SdkError::from)
     }

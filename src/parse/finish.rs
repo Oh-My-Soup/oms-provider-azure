@@ -5,18 +5,17 @@ use std::collections::BTreeMap;
 use oms_contracts::{
     ContentBlock, Continuation, ExecutionOwner, LogicalCallId, ModuleId,
     PROVIDER_ATTACHMENT_VERSION, ProviderCallId, ProviderEvent, ProviderFinishReason,
-    ProviderItemId, ProviderTurnResult, ReplayAttachment, ReplayMode, ToolCallSpec,
+    ProviderTurnResult, ReplayAttachment, ReplayMode, ToolCallSpec,
 };
 use oms_provider_support::{
-    NativeCall, NativeCallIdFault, check_native_call_ids, store_verified_payload,
+    NativeCall, NativeCallIdFault, check_native_call_ids, retry::EventGate, store_verified_payload,
 };
 use serde::de::IgnoredAny;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 
 use super::{
     AzureCallCorrelation, AzureReplayPayload, ParseContext,
-    output_items::{OutputItemState, StreamAccumulator},
+    output_items::{OutputItemState, OutputSlotKey, StreamAccumulator},
     stream::send_event,
 };
 use crate::{
@@ -44,7 +43,7 @@ pub(super) fn malformed_correlation(
 pub(super) async fn finalize_turn(
     mut acc: StreamAccumulator,
     ctx: &ParseContext,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    sink: &mut EventGate<'_>,
     replay_store: Option<&dyn ReplayPayloadStore>,
 ) -> Result<ProviderTurnResult, AzureError> {
     let usage = acc.usage.unwrap_or_default();
@@ -56,7 +55,7 @@ pub(super) async fn finalize_turn(
         acc.had_refusal,
     ) {
         ResponseEnd::Isolated(kind) => {
-            return finish_isolated_refusal(&mut acc, kind, event_tx).await;
+            return finish_isolated_refusal(&mut acc, kind, sink).await;
         }
         ResponseEnd::Cancelled => {
             // A cancelled turn never proposes tool calls, produces replay attachments,
@@ -64,7 +63,7 @@ pub(super) async fn finalize_turn(
             let mut assistant_content: Vec<ContentBlock> = Vec::new();
             for item_state in acc.items.into_values() {
                 match item_state {
-                    OutputItemState::Text { text } if !text.is_empty() => {
+                    OutputItemState::Text { text, .. } if !text.is_empty() => {
                         assistant_content.push(ContentBlock::Text { text });
                     }
                     OutputItemState::Reasoning {
@@ -80,7 +79,7 @@ pub(super) async fn finalize_turn(
             }
 
             if has_usage {
-                send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+                send_event(sink, ProviderEvent::UsageUpdate(usage)).await?;
             }
 
             let result = ProviderTurnResult {
@@ -92,7 +91,7 @@ pub(super) async fn finalize_turn(
                 replay_attachments: Vec::new(),
                 continuation: None,
             };
-            send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
+            send_event(sink, ProviderEvent::Completed(result.clone())).await?;
             return Ok(result);
         }
         ResponseEnd::UnexpectedStatus(status) => {
@@ -138,7 +137,7 @@ pub(super) async fn finalize_turn(
 
     for (_output_index, item_state) in acc.items {
         match item_state {
-            OutputItemState::Text { text } => {
+            OutputItemState::Text { text, .. } => {
                 if !text.is_empty() {
                     assistant_content.push(ContentBlock::Text { text });
                 }
@@ -147,6 +146,7 @@ pub(super) async fn finalize_turn(
                 text,
                 signature,
                 signed_item,
+                ..
             } => {
                 signed_items.extend(signed_item);
                 if !text.is_empty() || signature.is_some() {
@@ -179,16 +179,6 @@ pub(super) async fn finalize_turn(
                     )
                 })?;
 
-                let provider_item_id = match fc
-                    .raw_item_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                {
-                    Some(raw) => Some(ProviderItemId::new(raw)?),
-                    None => None,
-                };
-
                 let raw_args = fc.arguments();
                 let arguments_json: Value = if raw_args.is_empty() {
                     json!({})
@@ -212,7 +202,7 @@ pub(super) async fn finalize_turn(
                 let spec = ToolCallSpec {
                     logical_call_id: fc.logical_call_id,
                     provider_call_id: Some(provider_call_id),
-                    provider_item_id,
+                    provider_item_id: fc.provider_item_id,
                     execution_owner: ExecutionOwner::Host,
                     tool_name: fc.tool_name,
                     arguments_json,
@@ -227,18 +217,10 @@ pub(super) async fn finalize_turn(
                 tool_name,
                 arguments_json,
             } => {
-                let item_id = match provider_item_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                {
-                    Some(raw) => Some(ProviderItemId::new(raw)?),
-                    None => None,
-                };
                 let spec = ToolCallSpec {
                     logical_call_id,
                     provider_call_id: None,
-                    provider_item_id: item_id,
+                    provider_item_id,
                     execution_owner: ExecutionOwner::Provider,
                     tool_name,
                     arguments_json,
@@ -250,11 +232,11 @@ pub(super) async fn finalize_turn(
     }
 
     for spec in &tool_calls {
-        send_event(event_tx, ProviderEvent::ToolCallProposed(spec.clone())).await?;
+        send_event(sink, ProviderEvent::ToolCallProposed(spec.clone())).await?;
     }
 
     if has_usage {
-        send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+        send_event(sink, ProviderEvent::UsageUpdate(usage)).await?;
     }
 
     let replay_attachments = build_replay_attachments(
@@ -265,11 +247,7 @@ pub(super) async fn finalize_turn(
         replay_store,
     )?;
     for att in &replay_attachments {
-        send_event(
-            event_tx,
-            ProviderEvent::ReplayAttachmentProduced(att.clone()),
-        )
-        .await?;
+        send_event(sink, ProviderEvent::ReplayAttachmentProduced(att.clone())).await?;
     }
 
     let stored_response_id = acc.response_id.as_ref().filter(|_| !acc.is_unstored);
@@ -285,7 +263,7 @@ pub(super) async fn finalize_turn(
             .map(|ttl| ctx.now_unix_ms.saturating_add(ttl)),
     });
     if let Some(ref cont) = continuation {
-        send_event(event_tx, ProviderEvent::ContinuationUpdated(cont.clone())).await?;
+        send_event(sink, ProviderEvent::ContinuationUpdated(cont.clone())).await?;
     }
 
     let finish_reason = determine_finish_reason(has_host_tool_calls, normal_end);
@@ -300,7 +278,7 @@ pub(super) async fn finalize_turn(
         continuation,
     };
 
-    send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
+    send_event(sink, ProviderEvent::Completed(result.clone())).await?;
     Ok(result)
 }
 
@@ -318,7 +296,9 @@ fn reject_cut_off_call(tool_name: &str, arguments: &str) -> Result<(), AzureErro
     )))
 }
 
-fn validate_host_call_batch(items: &BTreeMap<usize, OutputItemState>) -> Result<(), AzureError> {
+fn validate_host_call_batch(
+    items: &BTreeMap<OutputSlotKey, OutputItemState>,
+) -> Result<(), AzureError> {
     let native_calls = items.values().filter_map(|item| match item {
         OutputItemState::FunctionCall(fc) => Some(NativeCall {
             logical_call_id: fc.logical_call_id,
@@ -470,7 +450,7 @@ enum IsolationKind {
 async fn finish_isolated_refusal(
     acc: &mut StreamAccumulator,
     kind: IsolationKind,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    sink: &mut EventGate<'_>,
 ) -> Result<ProviderTurnResult, AzureError> {
     if !acc.refusal_emitted {
         acc.refusal_emitted = true;
@@ -488,7 +468,7 @@ async fn finish_isolated_refusal(
             buffered
         };
         send_event(
-            event_tx,
+            sink,
             ProviderEvent::RefusalDiagnostic {
                 message,
                 provider_code: Some(provider_code.to_owned()),
@@ -498,7 +478,7 @@ async fn finish_isolated_refusal(
     }
 
     if let Some(usage) = acc.usage {
-        send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+        send_event(sink, ProviderEvent::UsageUpdate(usage)).await?;
     }
 
     let finish_reason = match kind {
@@ -515,7 +495,7 @@ async fn finish_isolated_refusal(
         replay_attachments: Vec::new(),
         continuation: None,
     };
-    send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
+    send_event(sink, ProviderEvent::Completed(result.clone())).await?;
     Ok(result)
 }
 
