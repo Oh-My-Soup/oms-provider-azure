@@ -7,7 +7,7 @@ use std::{
 };
 
 use oms_contracts::{ProviderEvent, ProviderTurnResult};
-use oms_provider_support::{ResponseBody, SseDecoder, SseUtf8Error};
+use oms_provider_support::{ResponseBody, SseDecoder, SseUtf8Error, StreamHealChunk};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -15,9 +15,10 @@ use super::{
     ParseContext,
     finish::finalize_turn,
     output_items::{
-        StreamAccumulator, StreamedTextKind, ingest_output_item, ingest_response_object,
-        reasoning_item,
+        OutputItemState, ResponseObjectInput, StreamAccumulator, StreamedTextKind,
+        ingest_output_item, ingest_response_object, reasoning_item,
     },
+    stream_guards::{ActiveStreamGuards, AzureStreamGuards},
 };
 use crate::{
     config::LogicalCallIdAllocator,
@@ -159,11 +160,12 @@ pub(crate) async fn parse_response_gated(
     id_alloc: &LogicalCallIdAllocator,
     event_tx: &mpsc::Sender<ProviderEvent>,
     replay_store: &dyn ReplayPayloadStore,
+    guards: &AzureStreamGuards,
 ) -> Result<GatedTurnOutput, GatedTurnError> {
     let mut gate = PreDeltaEventGate::new(event_tx);
     let outcome = {
         let mut sink = EventSink::Gated(&mut gate);
-        parse_response_into_sink(body, ctx, id_alloc, &mut sink, replay_store).await
+        parse_response_into_sink(body, ctx, id_alloc, &mut sink, replay_store, guards).await
     };
     let (emitted_any_delta, deferred_events) = gate.into_parts();
     match outcome {
@@ -185,17 +187,20 @@ async fn parse_response_into_sink(
     id_alloc: &LogicalCallIdAllocator,
     sink: &mut EventSink<'_, '_>,
     replay_store: &dyn ReplayPayloadStore,
+    guards: &AzureStreamGuards,
 ) -> Result<ProviderTurnResult, AzureError> {
     if sink.is_closed() {
         return Err(AzureError::StreamReceiverClosed);
     }
     if !race_receiver_closed(body.is_sse(), sink.event_tx()).await?? {
         let json_bytes = race_receiver_closed(body.read_to_end(), sink.event_tx()).await??;
-        let acc = read_response_body(&json_bytes, ctx, id_alloc, sink).await?;
-        return finalize_turn(acc, ctx, sink, Some(replay_store)).await;
+        let mut active_guards = ActiveStreamGuards::new(guards);
+        let acc = read_response_body(&json_bytes, ctx, id_alloc, sink, &mut active_guards).await?;
+        active_guards.flush_detector()?;
+        return finalize_turn(acc, ctx, sink, Some(replay_store), &active_guards).await;
     }
 
-    let mut parser = AzureSseParser::new();
+    let mut parser = AzureSseParser::with_stream_guards(guards);
     while let Some(chunk) = race_receiver_closed(body.next_chunk(), sink.event_tx()).await?? {
         if parser
             .push_chunk_into_sink(&chunk, ctx, id_alloc, sink)
@@ -218,13 +223,25 @@ async fn parse_response_into_sink(
 pub struct AzureSseParser {
     decoder: SseDecoder,
     acc: StreamAccumulator,
+    guards: ActiveStreamGuards,
     done: bool,
 }
 
 impl AzureSseParser {
-    /// Create a fresh incremental SSE parser.
+    /// Create a fresh incremental SSE parser with Wave 1 pass-through defaults.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create a fresh incremental SSE parser armed with [`AzureStreamGuards`]
+    /// (`ThinkingLoopDetector` and/or `StreamMarkupHealer`).
+    pub fn with_stream_guards(guards: &AzureStreamGuards) -> Self {
+        Self {
+            decoder: SseDecoder::default(),
+            acc: StreamAccumulator::default(),
+            guards: ActiveStreamGuards::new(guards),
+            done: false,
+        }
     }
 
     /// Feed an arbitrary raw byte chunk from the network stream into the parser.
@@ -259,6 +276,7 @@ impl AzureSseParser {
                 frame.event.as_deref(),
                 &frame.data,
                 &mut self.acc,
+                &mut self.guards,
                 ctx,
                 id_alloc,
                 sink,
@@ -302,6 +320,7 @@ impl AzureSseParser {
                     frame.event.as_deref(),
                     &frame.data,
                     &mut self.acc,
+                    &mut self.guards,
                     ctx,
                     id_alloc,
                     sink,
@@ -322,7 +341,12 @@ impl AzureSseParser {
             ));
         }
 
-        finalize_turn(self.acc, ctx, sink, replay_store).await
+        if let Some((active_idx, tail)) = self.guards.flush_active_healer()? {
+            apply_healed_chunk(active_idx, None, tail, &mut self.acc, sink).await?;
+        }
+        self.guards.flush_detector()?;
+
+        finalize_turn(self.acc, ctx, sink, replay_store, &self.guards).await
     }
 }
 
@@ -346,7 +370,29 @@ where
     I: IntoIterator<Item = B>,
     B: AsRef<[u8]>,
 {
-    let mut parser = AzureSseParser::new();
+    parse_responses_chunks_with_guards(
+        chunks,
+        ctx,
+        id_alloc,
+        event_tx,
+        &AzureStreamGuards::disabled(),
+    )
+    .await
+}
+
+/// Parse an Azure `OpenAI` Responses SSE chunk sequence armed with [`AzureStreamGuards`].
+pub async fn parse_responses_chunks_with_guards<I, B>(
+    chunks: I,
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+    guards: &AzureStreamGuards,
+) -> Result<ProviderTurnResult, AzureError>
+where
+    I: IntoIterator<Item = B>,
+    B: AsRef<[u8]>,
+{
+    let mut parser = AzureSseParser::with_stream_guards(guards);
     for chunk in chunks {
         if parser
             .push_chunk(chunk.as_ref(), ctx, id_alloc, event_tx)
@@ -371,6 +417,17 @@ pub async fn parse_responses_stream(
     parse_responses_chunks([sse_bytes], ctx, id_alloc, event_tx).await
 }
 
+/// Parse a complete Azure `OpenAI` Responses SSE payload armed with [`AzureStreamGuards`].
+pub async fn parse_responses_stream_with_guards(
+    sse_bytes: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+    guards: &AzureStreamGuards,
+) -> Result<ProviderTurnResult, AzureError> {
+    parse_responses_chunks_with_guards([sse_bytes], ctx, id_alloc, event_tx, guards).await
+}
+
 fn parse_output_index(payload: &Value) -> Result<Option<usize>, AzureError> {
     payload
         .get("output_index")
@@ -383,11 +440,43 @@ fn parse_output_index(payload: &Value) -> Result<Option<usize>, AzureError> {
         .transpose()
 }
 
+async fn apply_healed_chunk(
+    output_index: usize,
+    item_id: Option<&str>,
+    chunk: StreamHealChunk,
+    acc: &mut StreamAccumulator,
+    sink: &mut EventSink<'_, '_>,
+) -> Result<(), AzureError> {
+    if !chunk.thinking_delta.is_empty() {
+        acc.push_healed_reasoning(output_index, &chunk.thinking_delta);
+        send_event(
+            sink,
+            ProviderEvent::ReasoningDelta {
+                delta: chunk.thinking_delta,
+            },
+        )
+        .await?;
+    }
+    if chunk.text_delta.is_empty() {
+        let _ = acc.push_healed_text_delta(output_index, item_id, "");
+    } else if acc.push_healed_text_delta(output_index, item_id, &chunk.text_delta) {
+        send_event(
+            sink,
+            ProviderEvent::TextDelta {
+                delta: chunk.text_delta,
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Apply one frame. Returns `true` when the response is complete.
 async fn process_sse_frame(
     sse_event_name: Option<&str>,
     data: &str,
     acc: &mut StreamAccumulator,
+    guards: &mut ActiveStreamGuards,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
     sink: &mut EventSink<'_, '_>,
@@ -428,7 +517,26 @@ async fn process_sse_frame(
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             let output_index = parse_output_index(&payload)?;
             let item_id = payload.get("item_id").and_then(Value::as_str);
-            if acc.push_text_delta(output_index, item_id, delta)? && !delta.is_empty() {
+            if guards.has_healer() {
+                if !delta.is_empty() || output_index.is_some() || item_id.is_some() {
+                    let idx = acc.resolve_streamed_item_index(
+                        StreamedTextKind::Text,
+                        output_index,
+                        item_id,
+                    )?;
+                    let is_text_slot = match acc.items.get(&idx) {
+                        None | Some(OutputItemState::Text { .. }) => true,
+                        Some(_) => false,
+                    };
+                    if is_text_slot {
+                        let (switched_tail, chunk) = guards.on_text_delta(idx, delta)?;
+                        if let Some((prev_idx, tail)) = switched_tail {
+                            apply_healed_chunk(prev_idx, None, tail, acc, sink).await?;
+                        }
+                        apply_healed_chunk(idx, item_id, chunk, acc, sink).await?;
+                    }
+                }
+            } else if acc.push_text_delta(output_index, item_id, delta)? && !delta.is_empty() {
                 send_event(
                     sink,
                     ProviderEvent::TextDelta {
@@ -441,9 +549,23 @@ async fn process_sse_frame(
 
         "response.output_text.done" => {
             ensure_acknowledged(acc, ctx, sink).await?;
-            if let Some(full_text) = payload.get("text").and_then(Value::as_str) {
-                let output_index = parse_output_index(&payload)?;
-                let item_id = payload.get("item_id").and_then(Value::as_str);
+            let output_index = parse_output_index(&payload)?;
+            let item_id = payload.get("item_id").and_then(Value::as_str);
+            if guards.has_healer() {
+                let idx =
+                    acc.resolve_streamed_item_index(StreamedTextKind::Text, output_index, item_id)?;
+                if guards.was_text_item_healed(idx) {
+                    if let Some(tail) = guards.flush_healer_for_item(idx)? {
+                        apply_healed_chunk(idx, item_id, tail, acc, sink).await?;
+                    }
+                } else if let Some(full_text) = payload.get("text").and_then(Value::as_str) {
+                    if !full_text.is_empty() {
+                        let healed = guards.heal_complete_text(idx, full_text)?;
+                        acc.push_healed_reasoning(idx, &healed.thinking_delta);
+                        let _ = acc.push_healed_text_delta(idx, item_id, &healed.text_delta);
+                    }
+                }
+            } else if let Some(full_text) = payload.get("text").and_then(Value::as_str) {
                 acc.finish_text(output_index, item_id, full_text)?;
             }
         }
@@ -454,7 +576,13 @@ async fn process_sse_frame(
             if !delta.is_empty() {
                 let output_index = parse_output_index(&payload)?;
                 let item_id = payload.get("item_id").and_then(Value::as_str);
+                let idx = acc.resolve_streamed_item_index(
+                    StreamedTextKind::Reasoning,
+                    output_index,
+                    item_id,
+                )?;
                 if acc.push_reasoning_delta(output_index, item_id, delta)? {
+                    guards.on_native_reasoning_delta(idx, delta)?;
                     send_event(
                         sink,
                         ProviderEvent::ReasoningDelta {
@@ -471,7 +599,15 @@ async fn process_sse_frame(
             if let Some(full_text) = payload.get("text").and_then(Value::as_str) {
                 let output_index = parse_output_index(&payload)?;
                 let item_id = payload.get("item_id").and_then(Value::as_str);
+                let idx = acc.resolve_streamed_item_index(
+                    StreamedTextKind::Reasoning,
+                    output_index,
+                    item_id,
+                )?;
                 acc.finish_reasoning(output_index, item_id, full_text)?;
+                if !full_text.is_empty() && !guards.was_reasoning_item_streamed(idx) {
+                    guards.on_native_reasoning_delta(idx, full_text)?;
+                }
             }
         }
 
@@ -556,8 +692,9 @@ async fn process_sse_frame(
             ensure_acknowledged(acc, ctx, sink).await?;
             if let Some(item) = payload.get("item") {
                 let item_id = item.get("id").and_then(Value::as_str);
+                let item_type = item.get("type").and_then(Value::as_str);
                 let explicit_index = parse_output_index(&payload)?;
-                let output_index = match item.get("type").and_then(Value::as_str) {
+                let output_index = match item_type {
                     Some("message") => acc.resolve_streamed_item_index(
                         StreamedTextKind::Text,
                         explicit_index,
@@ -570,7 +707,22 @@ async fn process_sse_frame(
                     )?,
                     _ => acc.resolve_index(explicit_index, item_id)?,
                 };
-                ingest_output_item(acc, output_index, item, id_alloc, true)?;
+                if item_type == Some("message")
+                    && guards.has_healer()
+                    && guards.was_text_item_healed(output_index)
+                {
+                    guards
+                        .flush_healed_item_into_sink(acc, output_index, item_id, sink)
+                        .await?;
+                    acc.close_healed_text_item(output_index, item_id);
+                } else {
+                    ingest_output_item(acc, output_index, item, id_alloc, true)?;
+                    if let Some(kind) = item_type {
+                        guards
+                            .finalize_ingested_item(acc, kind, output_index, false, sink)
+                            .await?;
+                    }
+                }
                 if let Some(item_json) = reasoning_item(item).and_then(|_| frame_item(trimmed)) {
                     acc.keep_signed_item(output_index, item_json);
                 }
@@ -578,8 +730,23 @@ async fn process_sse_frame(
         }
 
         "response.completed" | "response.incomplete" => {
+            if let Some((active_idx, tail)) = guards.flush_active_healer()? {
+                apply_healed_chunk(active_idx, None, tail, acc, sink).await?;
+            }
             let response = payload.get("response").unwrap_or(&payload);
-            ingest_response_object(acc, response, trimmed, ctx, id_alloc, sink, false).await?;
+            ingest_response_object(
+                acc,
+                ResponseObjectInput {
+                    response,
+                    json: trimmed,
+                    emit_text_deltas: false,
+                },
+                ctx,
+                id_alloc,
+                sink,
+                guards,
+            )
+            .await?;
             if event_type == "response.incomplete" {
                 acc.status.get_or_insert_with(|| "incomplete".to_owned());
             }
@@ -614,9 +781,29 @@ pub async fn parse_responses_body(
     id_alloc: &LogicalCallIdAllocator,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, AzureError> {
+    parse_responses_body_with_guards(
+        json_bytes,
+        ctx,
+        id_alloc,
+        event_tx,
+        &AzureStreamGuards::disabled(),
+    )
+    .await
+}
+
+/// Parse a non-streaming Azure `OpenAI` Responses JSON body armed with [`AzureStreamGuards`].
+pub async fn parse_responses_body_with_guards(
+    json_bytes: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+    guards: &AzureStreamGuards,
+) -> Result<ProviderTurnResult, AzureError> {
     let mut sink = EventSink::Direct(event_tx);
-    let acc = read_response_body(json_bytes, ctx, id_alloc, &mut sink).await?;
-    finalize_turn(acc, ctx, &mut sink, None).await
+    let mut active_guards = ActiveStreamGuards::new(guards);
+    let acc = read_response_body(json_bytes, ctx, id_alloc, &mut sink, &mut active_guards).await?;
+    active_guards.flush_detector()?;
+    finalize_turn(acc, ctx, &mut sink, None, &active_guards).await
 }
 
 async fn read_response_body(
@@ -624,6 +811,7 @@ async fn read_response_body(
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
     sink: &mut EventSink<'_, '_>,
+    guards: &mut ActiveStreamGuards,
 ) -> Result<StreamAccumulator, AzureError> {
     let payload: Value = serde_json::from_slice(json_bytes).map_err(|err| {
         AzureError::MalformedResponse(format!("invalid JSON response body: {err}"))
@@ -646,7 +834,19 @@ async fn read_response_body(
     acc.seen_any_event = true;
 
     let json = std::str::from_utf8(json_bytes).unwrap_or_default();
-    ingest_response_object(&mut acc, &payload, json, ctx, id_alloc, sink, true).await?;
+    ingest_response_object(
+        &mut acc,
+        ResponseObjectInput {
+            response: &payload,
+            json,
+            emit_text_deltas: true,
+        },
+        ctx,
+        id_alloc,
+        sink,
+        guards,
+    )
+    .await?;
     Ok(acc)
 }
 

@@ -148,7 +148,7 @@ enum WireValue<'a> {
 }
 
 /// Serialize a request `body`, with the exact text of the `verbatim` input items.
-pub(super) fn serialize_body(
+pub(crate) fn serialize_body(
     body: &Value,
     verbatim: &BTreeMap<usize, String>,
 ) -> Result<Vec<u8>, serde_json::Error> {

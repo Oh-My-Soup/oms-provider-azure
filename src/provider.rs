@@ -19,7 +19,7 @@ use oms_contracts::{
 };
 use oms_provider_support::{
     ImageDetail, ImagePayloadResolver, ProjectionOutline, ResponseBody, RetryPolicy,
-    estimate_plan_tokens,
+    StreamHealConfig, ThinkingLoopConfig, estimate_plan_tokens,
     retry::{
         PreDeltaAttemptOutcome, PreDeltaRetryError, RetryableHttpOutcome, classify_http_response,
         evaluate_empty_completion_retry, execute_pre_delta_with_retry,
@@ -29,6 +29,10 @@ use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::{mpsc, watch};
 
 use crate::{
+    compaction::{
+        AzureCompactionOptions, AzureCompactionResult, EncodedAzureCompactionRequest,
+        encode_azure_compaction_request, parse_azure_compaction_response, validate_operation_id,
+    },
     config::{
         AzureOpenAiResponsesConfig, Clock, EpochProvider, LogicalCallIdAllocator, PROVIDER_ID,
         PROVIDER_MODULE_ID, StaticEpochProvider, SystemClock,
@@ -39,7 +43,8 @@ use crate::{
     },
     error::{AzureError, ERROR_FORMAT, names_lost_response},
     parse::{
-        GatedTurnError, GatedTurnOutput, ParseContext, parse_response_gated, race_receiver_closed,
+        AzureStreamGuards, GatedTurnError, GatedTurnOutput, ParseContext, StreamHealHook,
+        ThinkingLoopHook, parse_response_gated, race_receiver_closed,
     },
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
 };
@@ -60,6 +65,7 @@ pub struct AzureOpenAiResponsesProvider {
     image_resolver: Option<Arc<dyn ImagePayloadResolver>>,
     image_detail: Option<ImageDetail>,
     replay_store: Arc<dyn ReplayPayloadStore>,
+    stream_guards: AzureStreamGuards,
     /// The server refused to return encrypted reasoning, so later requests do not ask for it.
     no_encrypted_reasoning: AtomicBool,
     connection_epoch: AtomicU64,
@@ -97,6 +103,7 @@ impl AzureOpenAiResponsesProvider {
             image_resolver: None,
             image_detail: None,
             replay_store: Arc::new(InMemoryReplayPayloadStore::new()),
+            stream_guards: AzureStreamGuards::disabled(),
             no_encrypted_reasoning: AtomicBool::new(false),
             connection_epoch: AtomicU64::new(ConnectionEpoch::initial().as_u64()),
             logical_call_ids: LogicalCallIdAllocator::default(),
@@ -151,6 +158,43 @@ impl AzureOpenAiResponsesProvider {
     pub fn with_replay_store(mut self, store: Arc<dyn ReplayPayloadStore>) -> Self {
         self.replay_store = store;
         self
+    }
+
+    /// Attach [`AzureStreamGuards`] (`ThinkingLoopDetector` and/or `StreamMarkupHealer`) applied
+    /// to streamed and non-streamed responses.
+    pub fn with_stream_guards(mut self, guards: AzureStreamGuards) -> Self {
+        self.stream_guards = guards;
+        self
+    }
+
+    /// Enable or disable [`oms_provider_support::ThinkingLoopDetector`] on this provider.
+    pub const fn with_thinking_loop_config(mut self, config: Option<ThinkingLoopConfig>) -> Self {
+        self.stream_guards.thinking_loop_config = config;
+        self
+    }
+
+    /// Enable or disable [`oms_provider_support::StreamMarkupHealer`] on this provider.
+    pub const fn with_stream_heal_config(mut self, config: Option<StreamHealConfig>) -> Self {
+        self.stream_guards.stream_heal_config = config;
+        self
+    }
+
+    /// Register an observer hook fired when [`oms_provider_support::ThinkingLoopDetector`] trips.
+    pub fn with_thinking_loop_hook(mut self, hook: ThinkingLoopHook) -> Self {
+        self.stream_guards.on_thinking_loop = Some(hook);
+        self
+    }
+
+    /// Register an observer hook fired whenever [`oms_provider_support::StreamMarkupHealer`]
+    /// produces healed output or strips leaked internal markup.
+    pub fn with_stream_heal_hook(mut self, hook: StreamHealHook) -> Self {
+        self.stream_guards.on_stream_heal = Some(hook);
+        self
+    }
+
+    /// Borrow the active [`AzureStreamGuards`] configuration.
+    pub const fn stream_guards(&self) -> &AzureStreamGuards {
+        &self.stream_guards
     }
 
     /// Override the initial [`ConnectionEpoch`] stamped on produced continuations.
@@ -249,6 +293,194 @@ impl AzureOpenAiResponsesProvider {
             policy_epoch: epochs.policy_epoch,
             capability_epoch: epochs.capability_epoch,
         })
+    }
+
+    /// Build the brokered [`HttpBrokerRequest`] for an encoded Azure `OpenAI` Responses remote
+    /// compaction (`/responses/compact`) call.
+    ///
+    /// Strictly delegates `api-key` or Entra `Authorization: Bearer` injection to the host broker
+    /// via [`AzureOpenAiResponsesConfig::secret_handle`] with explicit [`oms_contracts::RedirectPolicy`].
+    pub fn build_compaction_http_request(
+        &self,
+        encoded: &EncodedAzureCompactionRequest,
+        plan: &ProviderRequestPlan,
+    ) -> Result<HttpBrokerRequest, AzureError> {
+        let body_bytes = encoded.body_bytes()?;
+
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_owned(), "application/json".to_owned());
+        headers.insert("accept".to_owned(), "application/json".to_owned());
+        if let Some(ref routing_key) = plan.cache_routing_key {
+            headers.insert(
+                "x-oms-prompt-cache-key".to_owned(),
+                routing_key.as_str().to_owned(),
+            );
+        }
+        if let Some(ref operation_id) = encoded.operation_id {
+            let validated = validate_operation_id(operation_id)?;
+            headers.insert("x-client-request-id".to_owned(), validated);
+        }
+
+        let epochs = self.epoch_provider.current_epochs();
+
+        Ok(HttpBrokerRequest {
+            method: "POST".to_owned(),
+            url: encoded.endpoint_url.clone(),
+            headers,
+            body: body_bytes,
+            secret_handle: Some(self.config.secret_handle.clone()),
+            credential_header: Some(self.config.auth_kind.credential_header().to_owned()),
+            credential_prefix: self
+                .config
+                .auth_kind
+                .credential_prefix()
+                .map(ToOwned::to_owned),
+            credential_scope: Some(CredentialScope {
+                provider_instance: PROVIDER_MODULE_ID.to_owned(),
+                account: self.config.account_affinity.clone(),
+            }),
+            redirect_policy: self.config.redirect_policy.clone(),
+            timeout_ms: self.config.timeout_ms,
+            lease_epoch: epochs.lease_epoch,
+            policy_epoch: epochs.policy_epoch,
+            capability_epoch: epochs.capability_epoch,
+        })
+    }
+
+    /// Execute an Azure `OpenAI` Responses remote compaction (`/responses/compact`) call through
+    /// the brokered HTTP boundary with bounded pre-delta transient retry, persisting the resulting
+    /// [`ReplayMode::NativeCompaction`] attachment into [`ReplayPayloadStore`].
+    pub async fn compact_remote(
+        &self,
+        plan: &ProviderRequestPlan,
+        compaction_options: &AzureCompactionOptions,
+    ) -> Result<AzureCompactionResult, AzureError> {
+        let connection_epoch = self.connection_epoch();
+        let mut encode_opts = EncodeOptions::new(self.clock.now_unix_ms())
+            .with_connection_epoch(connection_epoch)
+            .with_force_full_history_fallback(true);
+        if !self.no_encrypted_reasoning.load(Ordering::Relaxed) {
+            encode_opts = encode_opts.with_replay_store(self.replay_store.as_ref());
+        }
+        if let Some(ref resolver) = self.contribution_resolver {
+            encode_opts = encode_opts.with_contribution_resolver(resolver.as_ref());
+        }
+        if let Some(ref resolver) = self.image_resolver {
+            encode_opts = encode_opts.with_image_resolver(resolver.as_ref());
+        }
+        if let Some(detail) = self.image_detail {
+            encode_opts = encode_opts.with_image_detail(detail);
+        }
+
+        let encoded =
+            encode_azure_compaction_request(&self.config, plan, &encode_opts, compaction_options)?;
+        let retry_policy = self.config.retry_policy;
+        let cancel = CancelSignal::never();
+
+        execute_pre_delta_with_retry(
+            &retry_policy,
+            &cancel,
+            self.clock.as_ref(),
+            |delay| async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            },
+            |_attempt_num| self.execute_compaction_attempt(&encoded, plan, &retry_policy),
+        )
+        .await
+        .map_err(|retry_err| match retry_err {
+            PreDeltaRetryError::Cancelled => AzureError::Broker(SdkError::Cancelled(
+                "Azure OpenAI Responses compaction cancelled during retry backoff".to_owned(),
+            )),
+            PreDeltaRetryError::Attempt(err) => err,
+        })
+    }
+
+    async fn execute_compaction_attempt(
+        &self,
+        encoded: &EncodedAzureCompactionRequest,
+        plan: &ProviderRequestPlan,
+        retry_policy: &RetryPolicy,
+    ) -> PreDeltaAttemptOutcome<AzureCompactionResult, AzureError> {
+        let http_req = match self.build_compaction_http_request(encoded, plan) {
+            Ok(req) => req,
+            Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
+        };
+        let stream_resp = match self.http_broker.execute_http_stream(http_req).await {
+            Ok(resp) => resp,
+            Err(sdk_err) => {
+                let is_retryable = matches!(sdk_err, SdkError::TimedOut(_));
+                let error = AzureError::Broker(sdk_err);
+                return if is_retryable {
+                    PreDeltaAttemptOutcome::RetryableError {
+                        error,
+                        emitted_any_delta: false,
+                        retry_after: None,
+                    }
+                } else {
+                    PreDeltaAttemptOutcome::FatalError(error)
+                };
+            }
+        };
+
+        let status = stream_resp.status;
+        if !(200..300).contains(&status) {
+            let classification = classify_http_response(
+                status,
+                &stream_resp.headers,
+                self.clock.now_unix_ms(),
+                retry_policy,
+            );
+            let body = ResponseBody::new(stream_resp);
+            let error_bytes = body.read_error_body().await;
+            let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&error_bytes);
+            let error = AzureError::HttpStatus {
+                status,
+                provider_code,
+                body_excerpt,
+            };
+            return match classification {
+                RetryableHttpOutcome::Retryable { retry_after, .. } => {
+                    PreDeltaAttemptOutcome::RetryableError {
+                        error,
+                        emitted_any_delta: false,
+                        retry_after,
+                    }
+                }
+                RetryableHttpOutcome::NonRetryable { .. } | RetryableHttpOutcome::Success => {
+                    PreDeltaAttemptOutcome::FatalError(error)
+                }
+            };
+        }
+
+        let body = ResponseBody::new(stream_resp);
+        let bytes = match body.read_to_end().await {
+            Ok(bytes) => bytes,
+            Err(sdk_err) => {
+                let is_retryable = matches!(sdk_err, SdkError::TimedOut(_));
+                let error = AzureError::Broker(sdk_err);
+                return if is_retryable {
+                    PreDeltaAttemptOutcome::RetryableError {
+                        error,
+                        emitted_any_delta: false,
+                        retry_after: None,
+                    }
+                } else {
+                    PreDeltaAttemptOutcome::FatalError(error)
+                };
+            }
+        };
+
+        match parse_azure_compaction_response(
+            &bytes,
+            plan.turn_id,
+            encoded,
+            Some(self.replay_store.as_ref()),
+        ) {
+            Ok(result) => PreDeltaAttemptOutcome::Completed(result),
+            Err(error) => PreDeltaAttemptOutcome::FatalError(error),
+        }
     }
 
     /// Compute provider-specific [`ProjectionConstraints`] preserving atomic
@@ -571,6 +803,7 @@ impl AzureOpenAiResponsesProvider {
             &self.logical_call_ids,
             event_tx,
             self.replay_store.as_ref(),
+            &self.stream_guards,
         )
         .await
         {
@@ -676,6 +909,7 @@ fn is_retryable_stream_error(error: &AzureError) -> bool {
                 || code.eq_ignore_ascii_case("overloaded")
                 || code.eq_ignore_ascii_case("service_unavailable")
         }
+        // Thinking-loop interruptions and all other errors never retry blindly inside the provider.
         _ => false,
     }
 }

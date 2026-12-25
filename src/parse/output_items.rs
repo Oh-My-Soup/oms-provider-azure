@@ -10,6 +10,7 @@ use super::{
     ParseContext,
     finish::malformed_correlation,
     stream::{EventSink, ensure_acknowledged, send_event},
+    stream_guards::ActiveStreamGuards,
 };
 use crate::{
     config::LogicalCallIdAllocator,
@@ -113,6 +114,7 @@ pub(super) struct StreamAccumulator {
     pub(super) incomplete_reason: Option<String>,
     pub(super) usage: Option<TokenUsage>,
     pub(super) items: BTreeMap<usize, OutputItemState>,
+    pub(super) healed_reasoning_for_text: BTreeMap<usize, String>,
     pub(super) item_id_to_index: HashMap<String, usize>,
     open_text: OpenItems,
     open_reasoning: OpenItems,
@@ -195,6 +197,61 @@ impl StreamAccumulator {
             self.item_id_to_index.insert(id.to_owned(), index);
             self.open_text.mark_identified(index);
             self.open_reasoning.mark_identified(index);
+        }
+    }
+
+    /// Record reasoning text extracted by [`oms_provider_support::StreamMarkupHealer`] from a
+    /// streamed text item at `text_output_index`.
+    pub(super) fn push_healed_reasoning(&mut self, text_output_index: usize, delta: &str) {
+        if !delta.is_empty() {
+            self.healed_reasoning_for_text
+                .entry(text_output_index)
+                .or_default()
+                .push_str(delta);
+        }
+    }
+
+    /// Ensure `output_index` holds a text item, append healed visible text `delta`, and bind any
+    /// `item_id`. Returns `true` when `output_index` is a text item.
+    pub(super) fn push_healed_text_delta(
+        &mut self,
+        output_index: usize,
+        item_id: Option<&str>,
+        delta: &str,
+    ) -> bool {
+        let item_id = non_empty_id(item_id);
+        let matched = match self.items.entry(output_index) {
+            std::collections::btree_map::Entry::Occupied(mut occ) => {
+                if let OutputItemState::Text { text } = occ.get_mut() {
+                    text.push_str(delta);
+                    true
+                } else {
+                    false
+                }
+            }
+            std::collections::btree_map::Entry::Vacant(vac) => {
+                vac.insert(OutputItemState::Text {
+                    text: delta.to_owned(),
+                });
+                self.open_text.open_new(output_index, item_id.is_some());
+                true
+            }
+        };
+        if matched {
+            self.bind_item_id(item_id, output_index);
+        }
+        matched
+    }
+
+    /// Close a text item whose content was already streamed through [`oms_provider_support::StreamMarkupHealer`]
+    /// without overwriting its healed text with raw unhealed text from `done`/`completed`.
+    pub(super) fn close_healed_text_item(&mut self, output_index: usize, item_id: Option<&str>) {
+        if matches!(
+            self.items.get(&output_index),
+            Some(OutputItemState::Text { .. })
+        ) {
+            self.open_text.mark_closed(output_index);
+            self.set_item_id(item_id, output_index);
         }
     }
 
@@ -419,16 +476,27 @@ pub(super) fn reasoning_item(item: &Value) -> Option<&Value> {
     (item.get("type").and_then(Value::as_str) == Some("reasoning")).then_some(item)
 }
 
-/// Read a complete response. `json` is its text, or the text of the stream frame that has it.
+/// Inputs for reading a complete response JSON object (either non-streaming body or terminal SSE frame).
+pub(super) struct ResponseObjectInput<'a> {
+    pub(super) response: &'a Value,
+    pub(super) json: &'a str,
+    pub(super) emit_text_deltas: bool,
+}
+
+/// Read a complete response. `input.json` is its text, or the text of the stream frame that has it.
 pub(super) async fn ingest_response_object(
     acc: &mut StreamAccumulator,
-    response: &Value,
-    json: &str,
+    input: ResponseObjectInput<'_>,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
     sink: &mut EventSink<'_, '_>,
-    emit_text_deltas: bool,
+    guards: &mut ActiveStreamGuards,
 ) -> Result<(), AzureError> {
+    let ResponseObjectInput {
+        response,
+        json,
+        emit_text_deltas,
+    } = input;
     if let Some(id) = response
         .get("id")
         .and_then(Value::as_str)
@@ -535,9 +603,28 @@ pub(super) async fn ingest_response_object(
 
             claimed_indices.insert(target_idx);
             let existed_before = acc.items.contains_key(&target_idx);
-            ingest_output_item(acc, target_idx, item, id_alloc, true)?;
-            if let Some(item_json) = item_texts.get(idx) {
-                acc.keep_signed_item(target_idx, item_json);
+            if item_type == "message"
+                && guards.has_healer()
+                && guards.was_text_item_healed(target_idx)
+            {
+                guards
+                    .flush_healed_item_into_sink(acc, target_idx, item_id_opt, sink)
+                    .await?;
+                acc.close_healed_text_item(target_idx, item_id_opt);
+            } else {
+                ingest_output_item(acc, target_idx, item, id_alloc, true)?;
+                if let Some(item_json) = item_texts.get(idx) {
+                    acc.keep_signed_item(target_idx, item_json);
+                }
+                guards
+                    .finalize_ingested_item(
+                        acc,
+                        item_type,
+                        target_idx,
+                        emit_text_deltas && !existed_before,
+                        sink,
+                    )
+                    .await?;
             }
 
             if emit_text_deltas && !existed_before {
@@ -857,7 +944,7 @@ fn match_streamed_item(
     (is_same_kind && is_unmatched(idx)).then_some(idx)
 }
 
-fn parse_token_usage(val: &Value) -> Option<TokenUsage> {
+pub(crate) fn parse_token_usage(val: &Value) -> Option<TokenUsage> {
     if !val.is_object() {
         return None;
     }

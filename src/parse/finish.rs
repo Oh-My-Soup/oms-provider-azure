@@ -17,6 +17,7 @@ use super::{
     AzureCallCorrelation, AzureReplayPayload, ParseContext,
     output_items::{OutputItemState, StreamAccumulator},
     stream::{EventSink, send_event},
+    stream_guards::ActiveStreamGuards,
 };
 use crate::{
     config::PROVIDER_MODULE_ID,
@@ -45,6 +46,7 @@ pub(super) async fn finalize_turn(
     ctx: &ParseContext,
     sink: &mut EventSink<'_, '_>,
     replay_store: Option<&dyn ReplayPayloadStore>,
+    guards: &ActiveStreamGuards,
 ) -> Result<ProviderTurnResult, AzureError> {
     let usage = acc.usage.unwrap_or_default();
     let has_usage = acc.usage.is_some();
@@ -127,9 +129,18 @@ pub(super) async fn finalize_turn(
     let mut signed_items: Vec<String> = Vec::new();
     let mut has_host_tool_calls = false;
 
-    for (_output_index, item_state) in acc.items {
+    for (output_index, item_state) in acc.items {
         match item_state {
             OutputItemState::Text { text } => {
+                if let Some(healed_reasoning) = acc.healed_reasoning_for_text.remove(&output_index)
+                {
+                    if !healed_reasoning.is_empty() {
+                        assistant_content.push(ContentBlock::Reasoning {
+                            text: healed_reasoning,
+                            signature: None,
+                        });
+                    }
+                }
                 if !text.is_empty() {
                     assistant_content.push(ContentBlock::Text { text });
                 }
@@ -181,7 +192,7 @@ pub(super) async fn finalize_turn(
                 };
 
                 let raw_args = fc.arguments();
-                let arguments_json: Value = if raw_args.is_empty() {
+                let mut arguments_json: Value = if raw_args.is_empty() {
                     json!({})
                 } else {
                     serde_json::from_str(raw_args).map_err(|err| {
@@ -192,6 +203,7 @@ pub(super) async fn finalize_turn(
                         ))
                     })?
                 };
+                guards.sanitize_tool_arguments(&mut arguments_json);
 
                 if fc.tool_name.trim().is_empty() {
                     return Err(AzureError::MalformedResponse(format!(

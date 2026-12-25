@@ -24,8 +24,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use oms_contracts::{
     BlobRef, CacheRetention, CanonicalMessage, ConnectionEpoch, ContentBlock, ContentDigest,
     ExecutionOwner, LogicalCallId, MessageRole, ModelRequestOptions, ProviderCallId,
-    ProviderRequestPlan, ReplayCompatibilityKey, SamplingParams, ServiceTier, ToolDescriptor,
-    ToolOutcome, ToolResultBlock,
+    ProviderRequestPlan, ReplayCompatibilityKey, SamplingParams, ToolDescriptor, ToolOutcome,
+    ToolResultBlock,
 };
 pub use oms_provider_support::{
     EncodedImageBlock, ImageDetail, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
@@ -49,7 +49,7 @@ use crate::{
     replay::{ReplayPayloadStore, load_reasoning_items},
 };
 
-mod input_items;
+pub(crate) mod input_items;
 
 /// Value of `include` that asks for encrypted reasoning.
 const INCLUDE_ENCRYPTED_REASONING: &str = "reasoning.encrypted_content";
@@ -250,18 +250,28 @@ fn compute_projection_digest_for_tier(
     )
 }
 
-fn effective_service_tier(
+pub(crate) fn effective_service_tier(
     config: &AzureOpenAiResponsesConfig,
     request_options: Option<&ModelRequestOptions>,
 ) -> Option<AzureServiceTier> {
-    match request_options.map(|opts| opts.service_tier) {
-        None | Some(ServiceTier::Default) => config.service_tier,
-        Some(ServiceTier::Fast | ServiceTier::UltraFast) => Some(AzureServiceTier::Priority),
-        Some(ServiceTier::Slow) => Some(AzureServiceTier::Flex),
+    request_options
+        .and_then(|opts| AzureServiceTier::from_service_tier(opts.service_tier))
+        .or(config.service_tier)
+}
+
+pub(crate) const fn effective_cache_retention(
+    config: &AzureOpenAiResponsesConfig,
+    request_options: Option<&ModelRequestOptions>,
+) -> CacheRetention {
+    match request_options {
+        Some(opts) if !matches!(opts.cache_retention, CacheRetention::Default) => {
+            opts.cache_retention
+        }
+        _ => config.cache_retention,
     }
 }
 
-const fn wire_cache_retention(retention: CacheRetention) -> Option<&'static str> {
+pub(crate) const fn wire_cache_retention(retention: CacheRetention) -> Option<&'static str> {
     match retention {
         CacheRetention::Default => None,
         CacheRetention::Ephemeral => Some("in_memory"),
@@ -472,9 +482,8 @@ pub fn encode_azure_responses_request_with_options(
             Value::String(routing_key.as_str().to_owned()),
         );
     }
-    if let Some(retention) = options
-        .request_options
-        .and_then(|opts| wire_cache_retention(opts.cache_retention))
+    if let Some(retention) =
+        wire_cache_retention(effective_cache_retention(config, options.request_options))
     {
         body.insert(
             "prompt_cache_retention".to_owned(),

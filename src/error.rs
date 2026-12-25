@@ -4,7 +4,8 @@ use oms_contracts::{ContractError, LogicalCallId};
 pub use oms_provider_support::MalformedCorrelationKind;
 use oms_provider_support::{
     ErrorCodeField, ErrorScrub, ImageEncodeError, JsonErrorFormat, LogicalCallIdsExhausted,
-    REDACTED_CREDENTIAL, UnresolvedContribution, WireCallIdConflict,
+    REDACTED_CREDENTIAL, ThinkingLoopDetection, ThinkingLoopKind, UnresolvedContribution,
+    WireCallIdConflict,
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
@@ -43,6 +44,20 @@ pub enum AzureError {
     /// or forbidden redirect policy (RFC-0001 R19, B5).
     #[error("invalid Azure OpenAI Responses provider config: {0}")]
     InvalidConfig(String),
+
+    /// Native Azure Entra ID, Managed Identity `IMDS`, or Azure CLI authentication error.
+    ///
+    /// Never contains raw API keys, client secrets, or bearer tokens (`R19`, `CS-54`, `CS-56`).
+    #[error("Azure authentication failed: {0}")]
+    Auth(String),
+
+    /// Streaming or finalized model reasoning entered a degenerate loop caught by
+    /// [`oms_provider_support::ThinkingLoopDetector`].
+    #[error("Azure OpenAI Responses thinking loop detected ({kind:?}): {detection}")]
+    ThinkingLoopDetected {
+        detection: ThinkingLoopDetection,
+        kind: Option<ThinkingLoopKind>,
+    },
 
     /// HTTP credential broker returned a non-2xx status code.
     #[error("Azure OpenAI Responses HTTP error {status} (code={provider_code:?}): {body_excerpt}")]
@@ -92,6 +107,16 @@ impl AzureError {
     /// Returns `true` if this error is an RFC-0001 B4 malformed native correlation rejection.
     pub const fn is_malformed_native_correlation(&self) -> bool {
         matches!(self, Self::MalformedNativeCorrelation { .. })
+    }
+
+    /// Returns `true` if this error was caused by [`oms_provider_support::ThinkingLoopDetector`].
+    pub const fn is_thinking_loop(&self) -> bool {
+        matches!(self, Self::ThinkingLoopDetected { .. })
+    }
+
+    /// Returns `true` if this error is a native Azure authentication chain failure.
+    pub const fn is_auth_error(&self) -> bool {
+        matches!(self, Self::Auth(_))
     }
 
     /// Whether the server no longer has the response that the request continues.
@@ -241,6 +266,17 @@ pub(crate) fn scrub_error_message(raw: &str) -> String {
 /// Scrub and bound a short upstream value (error code, tool name or native ID) for error text.
 pub(crate) fn scrub_error_label(raw: &str) -> String {
     oms_provider_support::scrub_error_label(&scrub_azure_api_keys(raw))
+}
+
+/// Scrub and bound an upstream error message, additionally redacting any explicit secret literals.
+pub(crate) fn scrub_error_message_with_literals(raw: &str, literals: &[&str]) -> String {
+    let mut sanitized = raw.to_owned();
+    for literal in literals {
+        if !literal.is_empty() && sanitized.contains(literal) {
+            sanitized = sanitized.replace(literal, REDACTED_CREDENTIAL);
+        }
+    }
+    scrub_error_message(&sanitized)
 }
 
 /// Scrub and bound an error body that carried no usable error message.
