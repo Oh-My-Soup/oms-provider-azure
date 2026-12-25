@@ -22,7 +22,7 @@ mod stream;
 mod stream_guards;
 
 pub use finish::build_replay_attachments;
-pub(crate) use gate::{GatedTurnError, GatedTurnOutput, race_receiver_closed};
+pub(crate) use gate::race_receiver_closed;
 pub(crate) use stream::parse_response_gated;
 pub use stream::{
     AzureSseParser, parse_responses_body, parse_responses_body_with_guards, parse_responses_chunks,

@@ -490,7 +490,8 @@ async fn service_principal_client_credentials_exchanges_token_and_authorizes_liv
     let broker = Arc::new(
         ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
             .unwrap()
-            .with_redactor(redactor),
+            .with_redactor(redactor)
+            .unwrap(),
     );
     let base_config = AzureOpenAiResponsesConfig::from_base_url(
         &base_url,
@@ -1115,7 +1116,8 @@ async fn auth_chain_caches_fresh_lease_rotates_proactively_revokes_old_handle_an
     let epochs = LiveEpochFence::initial();
     let broker = ScopedHttpCredentialBroker::new(epochs.clone())
         .unwrap()
-        .with_redactor(shared_redactor);
+        .with_redactor(shared_redactor)
+        .unwrap();
     let account = ProviderAccountAffinity::new("acct-rot").unwrap();
     let endpoint_url = format!("http://{api_addr}/openai/v1/responses");
     let target = AzureBrokerTarget::from_config(&AzureOpenAiResponsesConfig::from_base_url(

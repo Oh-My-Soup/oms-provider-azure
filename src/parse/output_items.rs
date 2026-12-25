@@ -4,6 +4,7 @@
 use std::collections::{HashSet, btree_map::Entry};
 
 use oms_contracts::{ProviderCallId, ProviderEvent, ProviderItemId, TokenUsage};
+use oms_provider_support::retry::EventGate;
 use serde_json::Value;
 
 use super::{
@@ -13,7 +14,7 @@ use super::{
         item_kind, parse_item_id_for_kind,
     },
     finish::{ResponseEnd, classify_response_end, malformed_correlation},
-    gate::{EventSink, ensure_acknowledged, send_event},
+    gate::{ensure_acknowledged, send_event},
     stream_guards::ActiveStreamGuards,
 };
 use crate::{
@@ -103,7 +104,7 @@ pub(super) async fn ingest_response_object(
     input: ResponseObjectInput<'_>,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    sink: &mut EventSink<'_, '_>,
+    sink: &mut EventGate<'_>,
     guards: &mut ActiveStreamGuards,
 ) -> Result<(), AzureError> {
     let ResponseObjectInput {

@@ -335,7 +335,7 @@ impl ActiveStreamGuards {
         kind: OutputItemKind<'_>,
         key: OutputSlotKey,
         emit_healed_reasoning: bool,
-        sink: &mut super::gate::EventSink<'_, '_>,
+        sink: &mut oms_provider_support::retry::EventGate<'_>,
     ) -> Result<(), AzureError> {
         if kind == OutputItemKind::Text && self.has_healer() {
             let raw_text = match acc.items.get(&key) {
@@ -380,7 +380,7 @@ impl ActiveStreamGuards {
         acc: &mut StreamAccumulator,
         key: OutputSlotKey,
         item_id: Option<&ProviderItemId>,
-        sink: &mut super::gate::EventSink<'_, '_>,
+        sink: &mut oms_provider_support::retry::EventGate<'_>,
     ) -> Result<(), AzureError> {
         if let Some(tail) = self.flush_healer_for_item(key)? {
             if !tail.thinking_delta.is_empty() {

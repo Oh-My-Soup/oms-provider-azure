@@ -1,7 +1,9 @@
 //! Entry points for SSE and JSON responses, and the events of a stream.
 
 use oms_contracts::{ProviderEvent, ProviderItemId, ProviderTurnResult};
-use oms_provider_support::{ResponseBody, SseDecoder, SseUtf8Error, StreamHealChunk};
+use oms_provider_support::{
+    ResponseBody, SseDecoder, SseUtf8Error, StreamHealChunk, retry::EventGate,
+};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -12,10 +14,7 @@ use super::{
         item_kind, parse_call_item_id, parse_item_id_for_kind, parse_non_call_item_id,
     },
     finish::finalize_turn,
-    gate::{
-        EventSink, GatedTurnError, GatedTurnOutput, PreDeltaEventGate, ensure_acknowledged,
-        race_receiver_closed, send_event,
-    },
+    gate::{ensure_acknowledged, race_receiver_closed, send_event},
     output_items::{
         ResponseObjectInput, extract_message_refusal, ingest_output_item, ingest_response_object,
         response_is_terminal_isolated_or_failed,
@@ -28,61 +27,30 @@ use crate::{
     replay::{ReplayPayloadStore, frame_item},
 };
 
-/// Read a successful response with pre-delta event gating so benign empty completions can be
-/// retried cleanly without emitting duplicate acknowledgement or terminal events (`R9`, `R13`).
+/// Read a successful response routed through a shared pre-delta [`EventGate`] so the first
+/// `RequestAcknowledged` arrives immediately while retries never duplicate acknowledgements
+/// or terminal events (`R9`, `R13`, `CS-85`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal parser entry point threading body, context, continuation flag, allocator, event sink, gate, replay store, and guards"
+)]
 pub(crate) async fn parse_response_gated(
-    body: ResponseBody,
-    ctx: &ParseContext,
-    allow_continuation: bool,
-    id_alloc: &LogicalCallIdAllocator,
-    event_tx: &mpsc::Sender<ProviderEvent>,
-    replay_store: &dyn ReplayPayloadStore,
-    guards: &AzureStreamGuards,
-) -> Result<GatedTurnOutput, GatedTurnError> {
-    let mut gate = PreDeltaEventGate::new(event_tx);
-    let outcome = {
-        let mut sink = EventSink::Gated(&mut gate);
-        parse_response_into_sink(
-            body,
-            ctx,
-            allow_continuation,
-            id_alloc,
-            &mut sink,
-            replay_store,
-            guards,
-        )
-        .await
-    };
-    let (emitted_any_delta, deferred_events) = gate.into_parts();
-    match outcome {
-        Ok(result) => Ok(GatedTurnOutput {
-            result,
-            deferred_events,
-            emitted_any_delta,
-        }),
-        Err(error) => Err(GatedTurnError {
-            error,
-            emitted_any_delta,
-        }),
-    }
-}
-
-async fn parse_response_into_sink(
     mut body: ResponseBody,
     ctx: &ParseContext,
     allow_continuation: bool,
     id_alloc: &LogicalCallIdAllocator,
-    sink: &mut EventSink<'_, '_>,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+    gate: &mut EventGate<'_>,
     replay_store: &dyn ReplayPayloadStore,
     guards: &AzureStreamGuards,
 ) -> Result<ProviderTurnResult, AzureError> {
-    if sink.is_closed() {
+    if gate.is_receiver_closed() {
         return Err(AzureError::StreamReceiverClosed);
     }
-    if !race_receiver_closed(body.is_sse(), sink.event_tx()).await?? {
-        let json_bytes = race_receiver_closed(body.read_to_end(), sink.event_tx()).await??;
+    if !race_receiver_closed(body.is_sse(), event_tx).await?? {
+        let json_bytes = race_receiver_closed(body.read_to_end(), event_tx).await??;
         let mut active_guards = ActiveStreamGuards::new(guards);
-        let acc = read_response_body(&json_bytes, ctx, id_alloc, sink, &mut active_guards).await?;
+        let acc = read_response_body(&json_bytes, ctx, id_alloc, gate, &mut active_guards).await?;
         if !acc.is_isolated_or_aborted() {
             active_guards.flush_detector()?;
         }
@@ -90,7 +58,7 @@ async fn parse_response_into_sink(
             acc,
             ctx,
             allow_continuation,
-            sink,
+            gate,
             Some(replay_store),
             &active_guards,
         )
@@ -98,16 +66,16 @@ async fn parse_response_into_sink(
     }
 
     let mut parser = AzureSseParser::with_stream_guards(guards);
-    while let Some(chunk) = race_receiver_closed(body.next_chunk(), sink.event_tx()).await?? {
+    while let Some(chunk) = race_receiver_closed(body.next_chunk(), event_tx).await?? {
         if parser
-            .push_chunk_into_sink(&chunk, ctx, id_alloc, sink)
+            .push_chunk_into_gate(&chunk, ctx, id_alloc, gate)
             .await?
         {
             break;
         }
     }
     parser
-        .finish_into_sink(ctx, allow_continuation, id_alloc, sink, Some(replay_store))
+        .finish_into_gate(ctx, allow_continuation, id_alloc, gate, Some(replay_store))
         .await
 }
 
@@ -151,17 +119,17 @@ impl AzureSseParser {
         id_alloc: &LogicalCallIdAllocator,
         event_tx: &mpsc::Sender<ProviderEvent>,
     ) -> Result<bool, AzureError> {
-        let mut sink = EventSink::Direct(event_tx);
-        self.push_chunk_into_sink(chunk, ctx, id_alloc, &mut sink)
+        let mut gate = EventGate::passthrough(event_tx);
+        self.push_chunk_into_gate(chunk, ctx, id_alloc, &mut gate)
             .await
     }
 
-    async fn push_chunk_into_sink(
+    async fn push_chunk_into_gate(
         &mut self,
         chunk: &[u8],
         ctx: &ParseContext,
         id_alloc: &LogicalCallIdAllocator,
-        sink: &mut EventSink<'_, '_>,
+        sink: &mut EventGate<'_>,
     ) -> Result<bool, AzureError> {
         if self.done || chunk.is_empty() {
             return Ok(self.done);
@@ -197,20 +165,20 @@ impl AzureSseParser {
         id_alloc: &LogicalCallIdAllocator,
         event_tx: &mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, AzureError> {
-        let mut sink = EventSink::Direct(event_tx);
-        self.finish_into_sink(ctx, true, id_alloc, &mut sink, None)
+        let mut gate = EventGate::passthrough(event_tx);
+        self.finish_into_gate(ctx, true, id_alloc, &mut gate, None)
             .await
     }
 
-    async fn finish_into_sink(
+    async fn finish_into_gate(
         mut self,
         ctx: &ParseContext,
         allow_continuation: bool,
         id_alloc: &LogicalCallIdAllocator,
-        sink: &mut EventSink<'_, '_>,
+        sink: &mut EventGate<'_>,
         replay_store: Option<&dyn ReplayPayloadStore>,
     ) -> Result<ProviderTurnResult, AzureError> {
-        if sink.is_closed() {
+        if sink.is_receiver_closed() {
             return Err(AzureError::StreamReceiverClosed);
         }
         if !self.done {
@@ -354,7 +322,7 @@ async fn apply_healed_chunk(
     item_id: Option<&ProviderItemId>,
     chunk: StreamHealChunk,
     acc: &mut StreamAccumulator,
-    sink: &mut EventSink<'_, '_>,
+    sink: &mut EventGate<'_>,
 ) -> Result<(), AzureError> {
     if !chunk.thinking_delta.is_empty() {
         acc.push_healed_reasoning(key, &chunk.thinking_delta);
@@ -388,7 +356,7 @@ async fn process_sse_frame(
     guards: &mut ActiveStreamGuards,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    sink: &mut EventSink<'_, '_>,
+    sink: &mut EventGate<'_>,
 ) -> Result<bool, AzureError> {
     let trimmed = data.trim();
     if trimmed.is_empty() {
@@ -835,20 +803,20 @@ pub async fn parse_responses_body_with_guards(
     event_tx: &mpsc::Sender<ProviderEvent>,
     guards: &AzureStreamGuards,
 ) -> Result<ProviderTurnResult, AzureError> {
-    let mut sink = EventSink::Direct(event_tx);
+    let mut gate = EventGate::passthrough(event_tx);
     let mut active_guards = ActiveStreamGuards::new(guards);
-    let acc = read_response_body(json_bytes, ctx, id_alloc, &mut sink, &mut active_guards).await?;
+    let acc = read_response_body(json_bytes, ctx, id_alloc, &mut gate, &mut active_guards).await?;
     if !acc.is_isolated_or_aborted() {
         active_guards.flush_detector()?;
     }
-    finalize_turn(acc, ctx, true, &mut sink, None, &active_guards).await
+    finalize_turn(acc, ctx, true, &mut gate, None, &active_guards).await
 }
 
 async fn read_response_body(
     json_bytes: &[u8],
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    sink: &mut EventSink<'_, '_>,
+    sink: &mut EventGate<'_>,
     guards: &mut ActiveStreamGuards,
 ) -> Result<StreamAccumulator, AzureError> {
     let payload: Value = serde_json::from_slice(json_bytes).map_err(|err| {

@@ -156,7 +156,8 @@ fn build_scoped_broker(
 
     let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
         .expect("broker")
-        .with_redactor(redactor);
+        .with_redactor(redactor)
+        .expect("redactor");
     broker.register_secret(entry).expect("register secret");
 
     (handle, Arc::new(broker))

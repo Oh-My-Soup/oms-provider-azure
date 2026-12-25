@@ -8,7 +8,7 @@ use oms_contracts::{
     ProviderTurnResult, ReplayAttachment, ReplayMode, ToolCallSpec,
 };
 use oms_provider_support::{
-    NativeCall, NativeCallIdFault, check_native_call_ids, store_verified_payload,
+    NativeCall, NativeCallIdFault, check_native_call_ids, retry::EventGate, store_verified_payload,
 };
 use serde::de::IgnoredAny;
 use serde_json::{Value, json};
@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use super::{
     AzureCallCorrelation, AzureReplayPayload, ParseContext,
     accumulator::{OutputItemState, OutputSlotKey, StreamAccumulator},
-    gate::{EventSink, send_event},
+    gate::send_event,
     stream_guards::ActiveStreamGuards,
 };
 use crate::{
@@ -45,7 +45,7 @@ pub(super) async fn finalize_turn(
     mut acc: StreamAccumulator,
     ctx: &ParseContext,
     allow_continuation: bool,
-    sink: &mut EventSink<'_, '_>,
+    sink: &mut EventGate<'_>,
     replay_store: Option<&dyn ReplayPayloadStore>,
     guards: &ActiveStreamGuards,
 ) -> Result<ProviderTurnResult, AzureError> {
@@ -454,7 +454,7 @@ async fn finish_isolated_refusal(
     is_content_filter: bool,
     usage: oms_contracts::TokenUsage,
     has_usage: bool,
-    sink: &mut EventSink<'_, '_>,
+    sink: &mut EventGate<'_>,
 ) -> Result<ProviderTurnResult, AzureError> {
     if !acc.refusal_emitted {
         acc.refusal_emitted = true;

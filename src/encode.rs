@@ -34,7 +34,7 @@ pub use oms_provider_support::{
 use oms_provider_support::{
     MissingNativeCallId, extract_host_call_order, full_history_call_ids, has_native_call_ids,
     join_instructions, native_call_ids, order_tool_results, resolve_and_encode_image_ref,
-    resolve_request_contributions, turn_local_position, validate_image_media_type,
+    resolve_request_contributions, turn_local_position,
 };
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
@@ -670,20 +670,34 @@ struct ImageEncodeContext<'a> {
     detail: Option<ImageDetail>,
 }
 
+fn image_placeholder_block(blob_ref: &BlobRef, media_type: &str) -> Value {
+    json!({
+        "type": "input_text",
+        "text": format!("[image_ref: {media_type} {blob_ref}]"),
+    })
+}
+
 fn encode_image_ref(
     blob_ref: &BlobRef,
     media_type: &str,
     media_ctx: ImageEncodeContext<'_>,
-) -> Result<Value, AzureError> {
-    // Always validate the MIME allowlist fail-closed before checking resolver availability.
-    let _ = validate_image_media_type(media_type)?;
+) -> Result<Option<EncodedImageBlock>, AzureError> {
     let Some(resolver) = media_ctx.resolver else {
-        return Err(AzureError::ImageEncode(ImageEncodeError::MissingPayload {
-            blob_ref: blob_ref.clone(),
-        }));
+        return Ok(None);
     };
-    let encoded = resolve_and_encode_image_ref(blob_ref, media_type, resolver, media_ctx.detail)?;
-    Ok(encoded.to_openai_responses_input_image_block())
+    match resolve_and_encode_image_ref(blob_ref, media_type, resolver, media_ctx.detail) {
+        Ok(encoded) => Ok(Some(encoded)),
+        Err(ImageEncodeError::DigestMismatch(mismatch)) => Err(AzureError::ImageEncode(
+            ImageEncodeError::DigestMismatch(mismatch),
+        )),
+        Err(
+            ImageEncodeError::MissingPayload { .. }
+            | ImageEncodeError::EmptyPayload { .. }
+            | ImageEncodeError::PayloadTooLarge { .. }
+            | ImageEncodeError::UnsupportedMediaType { .. }
+            | ImageEncodeError::NotContentAddressed { .. },
+        ) => Ok(None),
+    }
 }
 
 fn encode_tool_result_output(
@@ -695,8 +709,9 @@ fn encode_tool_result_output(
             .content_blocks
             .iter()
             .any(|block| matches!(block, ContentBlock::ImageRef { .. }));
-        if has_image {
+        if has_image && media_ctx.resolver.is_some() {
             let mut parts = Vec::new();
+            let mut resolved_any_image = false;
             for block in &output.content_blocks {
                 match block {
                     ContentBlock::Text { text } if !text.is_empty() => {
@@ -706,7 +721,12 @@ fn encode_tool_result_output(
                         blob_ref,
                         media_type,
                     } => {
-                        parts.push(encode_image_ref(blob_ref, media_type, media_ctx)?);
+                        if let Some(encoded) = encode_image_ref(blob_ref, media_type, media_ctx)? {
+                            resolved_any_image = true;
+                            parts.push(encoded.to_openai_responses_input_image_block());
+                        } else {
+                            parts.push(image_placeholder_block(blob_ref, media_type));
+                        }
                     }
                     ContentBlock::ArtifactRef {
                         blob_ref,
@@ -731,7 +751,9 @@ fn encode_tool_result_output(
                     | ContentBlock::ToolResult(_) => {}
                 }
             }
-            return Ok(Value::Array(parts));
+            if resolved_any_image {
+                return Ok(Value::Array(parts));
+            }
         }
     }
     Ok(Value::String(encode_tool_outcome(outcome)))
@@ -773,7 +795,14 @@ fn encode_message_slice(
                             blob_ref,
                             media_type,
                         } => {
-                            content_parts.push(encode_image_ref(blob_ref, media_type, media_ctx)?);
+                            let block_json =
+                                match encode_image_ref(blob_ref, media_type, media_ctx)? {
+                                    Some(encoded) => {
+                                        encoded.to_openai_responses_input_image_block()
+                                    }
+                                    None => image_placeholder_block(blob_ref, media_type),
+                                };
+                            content_parts.push(block_json);
                         }
                         ContentBlock::ArtifactRef {
                             blob_ref,

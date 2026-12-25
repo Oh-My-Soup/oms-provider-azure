@@ -156,7 +156,8 @@ fn build_scoped_broker(
 
     let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
         .expect("broker")
-        .with_redactor(redactor);
+        .with_redactor(redactor)
+        .expect("attach redactor");
     broker
         .register_secret(entry.clone())
         .expect("register secret");
@@ -1771,6 +1772,7 @@ async fn test_11_upstream_error_text_scrubbed_and_size_limited() {
             status,
             provider_code,
             body_excerpt,
+            ..
         } => {
             assert_eq!(status, 401);
             assert_eq!(provider_code.as_deref(), Some("invalid_api_key"));

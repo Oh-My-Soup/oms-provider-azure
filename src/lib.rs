@@ -35,7 +35,7 @@
 //! - **Multimodal `ImageRef` Native Wire Encoding**: Validates image MIME allowlist, size
 //!   caps, and `blob:sha256:` digests fail-closed via [`ImagePayloadResolver`] and emits native
 //!   Azure `OpenAI` Responses `input_image` data-URI blocks.
-//! - **Per-Request `ModelRequestOptions`**: Implements [`oms_sdk::Provider::stream_turn_with_options`]
+//! - **`ModelRequestOptions`**: Implements [`oms_sdk::Provider::stream_turn_with_options`]
 //!   mapping `ServiceTier`, `CacheRetention`, and supported `SamplingParams` (`temperature`,
 //!   `top_p`, `max_output_tokens`; omitting unsupported Responses top-level `top_k` and
 //!   `stop`) onto wire requests while keeping `stream_turn` backwards-compatible.
