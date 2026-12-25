@@ -375,6 +375,29 @@ impl StreamAccumulator {
     }
 }
 
+/// Read a field that says how the response ended. Some servers leave it out, so a missing, null or
+/// blank value is `None`. Any other type is an error, because the response may not be complete.
+fn read_end_field<'a>(object: &'a Value, name: &str) -> Result<Option<&'a str>, AzureError> {
+    match object.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.trim()).filter(|text| !text.is_empty())),
+        Some(_) => Err(AzureError::MalformedResponse(format!(
+            "the `{name}` of the response is not text"
+        ))),
+    }
+}
+
+/// Read why the response is incomplete, with the rules of [`read_end_field`].
+fn read_incomplete_reason(response: &Value) -> Result<Option<&str>, AzureError> {
+    match response.get("incomplete_details") {
+        None | Some(Value::Null) => Ok(None),
+        Some(details @ Value::Object(_)) => read_end_field(details, "reason"),
+        Some(_) => Err(AzureError::MalformedResponse(
+            "the `incomplete_details` of the response is not an object".to_owned(),
+        )),
+    }
+}
+
 /// Read a complete response. `json` is its text, or the text of the stream frame that has it.
 pub(super) async fn ingest_response_object(
     acc: &mut StreamAccumulator,
@@ -394,12 +417,7 @@ pub(super) async fn ingest_response_object(
     }
     ensure_acknowledged(acc, ctx, sink).await?;
 
-    if let Some(status) = response
-        .get("status")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+    if let Some(status) = read_end_field(response, "status")? {
         acc.status = Some(status.to_owned());
         if status == "failed" {
             let (code, message) = ERROR_FORMAT
@@ -408,12 +426,7 @@ pub(super) async fn ingest_response_object(
         }
     }
 
-    if let Some(reason) = response
-        .pointer("/incomplete_details/reason")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+    if let Some(reason) = read_incomplete_reason(response)? {
         acc.incomplete_reason = Some(reason.to_owned());
     }
 

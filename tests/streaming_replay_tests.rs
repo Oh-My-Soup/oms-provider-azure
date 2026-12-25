@@ -2563,15 +2563,10 @@ async fn non_terminal_and_unknown_response_statuses_fail_closed() {
     for status in ["queued", "in_progress", "aborted"] {
         for arguments in ["", "{\"force\":", "{\"force\":true}"] {
             let (result, events) = run_body(&json_response(status, arguments)).await;
+            let message = malformed(result);
             assert!(
-                matches!(
-                    result,
-                    Err(AzureError::ProviderResponseFailed {
-                        code: Some(ref code),
-                        ref message,
-                    }) if code == status && message.contains(status)
-                ),
-                "status={status} args={arguments} got={result:?}"
+                message.contains(status),
+                "status={status} args={arguments} got={message}"
             );
             assert!(!has_finished(&events), "status={status} args={arguments}");
         }
@@ -2579,7 +2574,7 @@ async fn non_terminal_and_unknown_response_statuses_fail_closed() {
 }
 
 #[tokio::test]
-async fn unexpected_incomplete_reasons_fail_closed_with_reason_code() {
+async fn unexpected_incomplete_reasons_fail_closed_and_name_the_reason() {
     for (status, reason) in [
         ("incomplete", "upstream_error"),
         ("incomplete", "steered"),
@@ -2596,17 +2591,78 @@ async fn unexpected_incomplete_reasons_fail_closed_with_reason_code() {
         })
         .to_string();
         let (result, events) = run_body(&body).await;
+        let message = malformed(result);
         assert!(
-            matches!(
-                result,
-                Err(AzureError::ProviderResponseFailed {
-                    code: Some(ref code),
-                    ref message,
-                }) if code == reason && message.contains(reason)
-            ),
-            "status={status} reason={reason} got={result:?}"
+            message.contains(reason),
+            "status={status} reason={reason} got={message}"
         );
         assert!(!has_finished(&events), "status={status} reason={reason}");
+    }
+}
+
+#[tokio::test]
+async fn an_unexpected_ending_is_not_retried_as_a_transient_error() {
+    for ending in [
+        json!({"status": "incomplete", "incomplete_details": {"reason": "server_error"}}),
+        json!({"status": "completed", "incomplete_details": {"reason": "rate_limit_exceeded"}}),
+        json!({"status": "overloaded"}),
+    ] {
+        let broker = Arc::new(ChunkBroker::default());
+        broker.push_body(200, &ending.to_string());
+        broker.push_body(200, &text_turn_sse("resp_retry"));
+
+        let (result, events) = run(&provider(config(), &broker), first_plan()).await;
+        malformed(result);
+        assert_eq!(broker.bodies().len(), 1, "ending={ending}");
+        assert!(!has_finished(&events), "ending={ending}");
+    }
+}
+
+#[tokio::test]
+async fn an_ending_of_the_wrong_type_does_not_run_tool_calls() {
+    let call = json!([{
+        "id": "fc_1", "type": "function_call", "call_id": "call_1",
+        "name": "cleanup", "arguments": "{\"force\":true}"
+    }]);
+    let endings = [
+        ("status", json!(7)),
+        ("status", json!(["cancelled"])),
+        ("incomplete_details", json!("cancelled")),
+        ("incomplete_details", json!({"reason": ["cancelled"]})),
+    ];
+    for (field, value) in endings {
+        let mut response = json!({"id": "resp_1", "status": "completed", "output": call});
+        response[field] = value;
+        let completed = json!({"type": "response.completed", "response": response});
+
+        for body in [response.to_string(), frame(&completed)] {
+            let (result, events) = run_body(&body).await;
+            malformed(result);
+            assert!(!has_finished(&events), "body={body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_ending_without_a_value_counts_as_completed() {
+    for ending in [
+        json!({}),
+        json!({"status": null, "incomplete_details": null}),
+        json!({"status": "completed", "incomplete_details": {"reason": null}}),
+    ] {
+        let mut response = ending.clone();
+        response["id"] = json!("resp_1");
+        response["output"] = json!([{
+            "id": "fc_1", "type": "function_call", "call_id": "call_1",
+            "name": "cleanup", "arguments": "{\"force\":true}"
+        }]);
+        let (result, _) = run_body(&response.to_string()).await;
+        let result = result.unwrap();
+        assert_eq!(
+            result.finish_reason,
+            ProviderFinishReason::ToolCalls,
+            "ending={ending}"
+        );
     }
 }
 
