@@ -18,6 +18,7 @@ mod accumulator;
 mod finish;
 mod gate;
 mod output_items;
+mod slot;
 mod stream;
 mod stream_guards;
 

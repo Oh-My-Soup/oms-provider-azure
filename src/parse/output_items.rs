@@ -10,10 +10,10 @@ use serde_json::Value;
 use super::{
     ParseContext,
     accumulator::{
-        OutputItemKind, OutputItemState, OutputSlotKey, PendingFunctionCall, StreamAccumulator,
-        item_kind, parse_item_id_for_kind,
+        OutputItemKind, OutputItemState, OutputItemTarget, OutputSlotKey, PendingFunctionCall,
+        StreamAccumulator, item_kind, parse_item_id_for_kind,
     },
-    finish::{ResponseEnd, classify_response_end, malformed_correlation},
+    finish::{IsolationKind, ResponseEnd, classify_response_end, malformed_correlation},
     gate::{ensure_acknowledged, send_event},
     stream_guards::ActiveStreamGuards,
 };
@@ -75,7 +75,10 @@ pub(super) fn response_is_terminal_isolated_or_failed(response: &Value) -> bool 
 
     if matches!(
         classify_response_end(status, incomplete_reason, false),
-        ResponseEnd::ContentFilter | ResponseEnd::Cancelled | ResponseEnd::UnexpectedStatus { .. }
+        ResponseEnd::Isolated(IsolationKind::ContentFilter)
+            | ResponseEnd::Cancelled
+            | ResponseEnd::UnexpectedStatus(_)
+            | ResponseEnd::UnexpectedReason(_)
     ) {
         return true;
     }
@@ -289,20 +292,19 @@ pub(super) async fn ingest_response_object(
             };
 
             let existed_before = acc.items.contains_key(&target_key);
+            let target = OutputItemTarget {
+                slot_key: target_key,
+                event_output_index: Some(idx),
+                kind: *kind,
+                item_id: item_id_opt.as_ref(),
+                is_final: true,
+            };
 
             if is_aborted {
                 // Aborted/cancelled responses must not emit `TextDelta`/`ReasoningDelta` or run
                 // `ThinkingLoopDetector`/`StreamMarkupHealer`, while preserving any partial text
                 // already collected.
-                ingest_output_item(
-                    acc,
-                    target_key,
-                    *kind,
-                    item_id_opt.as_ref(),
-                    item,
-                    id_alloc,
-                    true,
-                )?;
+                ingest_output_item(acc, target, item, id_alloc)?;
                 claimed_keys.insert(target_key);
                 continue;
             }
@@ -316,15 +318,7 @@ pub(super) async fn ingest_response_object(
                     .await?;
                 acc.close_healed_text_item(target_key, item_id_opt.as_ref());
             } else {
-                ingest_output_item(
-                    acc,
-                    target_key,
-                    *kind,
-                    item_id_opt.as_ref(),
-                    item,
-                    id_alloc,
-                    true,
-                )?;
+                ingest_output_item(acc, target, item, id_alloc)?;
                 if *kind == OutputItemKind::Reasoning {
                     if let Some(item_json) = item_texts.get(idx) {
                         acc.keep_signed_item(target_key, item_json);
@@ -363,13 +357,17 @@ pub(super) async fn ingest_response_object(
 
 pub(super) fn ingest_output_item(
     acc: &mut StreamAccumulator,
-    target_key: OutputSlotKey,
-    kind: OutputItemKind<'_>,
-    item_id: Option<&ProviderItemId>,
+    target: OutputItemTarget<'_>,
     item: &Value,
     id_alloc: &LogicalCallIdAllocator,
-    is_final: bool,
 ) -> Result<(), AzureError> {
+    let OutputItemTarget {
+        slot_key: target_key,
+        event_output_index,
+        kind,
+        item_id,
+        is_final,
+    } = target;
     if let Some(existing) = acc.items.get(&target_key) {
         if !existing.matches_kind(kind) {
             return Err(AzureError::MalformedResponse(format!(
@@ -422,6 +420,12 @@ pub(super) fn ingest_output_item(
                     }
                     _ => {}
                 }
+                existing.check_repeated_call_conflict(
+                    target_key,
+                    event_output_index,
+                    raw_args,
+                    (!tool_name.is_empty()).then_some(tool_name.as_str()),
+                )?;
                 if existing.provider_item_id.is_none() {
                     existing.provider_item_id = item_id.cloned();
                 }

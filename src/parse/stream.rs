@@ -10,10 +10,11 @@ use tokio::sync::mpsc;
 use super::{
     ParseContext,
     accumulator::{
-        OutputItemKind, OutputItemState, OutputSlotKey, StreamAccumulator, StreamedTextKind,
-        item_kind, parse_call_item_id, parse_item_id_for_kind, parse_non_call_item_id,
+        OutputItemKind, OutputItemState, OutputItemTarget, OutputSlotKey, StreamAccumulator,
+        StreamedTextKind, item_kind, parse_call_item_id, parse_item_id_for_kind,
+        parse_non_call_item_id,
     },
-    finish::finalize_turn,
+    finish::{finalize_turn, malformed_correlation},
     gate::{ensure_acknowledged, race_receiver_closed, send_event},
     output_items::{
         ResponseObjectInput, extract_message_refusal, ingest_output_item, ingest_response_object,
@@ -23,7 +24,7 @@ use super::{
 };
 use crate::{
     config::LogicalCallIdAllocator,
-    error::{AzureError, ERROR_FORMAT},
+    error::{AzureError, ERROR_FORMAT, MalformedCorrelationKind},
     replay::{ReplayPayloadStore, frame_item},
 };
 
@@ -402,8 +403,12 @@ async fn process_sse_frame(
             let item_id = parse_non_call_item_id(payload.get("item_id").and_then(Value::as_str));
             if guards.has_healer() {
                 if !delta.is_empty() || output_index.is_some() || item_id.is_some() {
-                    let key =
-                        acc.resolve_item_key(OutputItemKind::Text, output_index, item_id.as_ref())?;
+                    let key = acc.resolve_item_key(
+                        OutputItemKind::Text,
+                        output_index,
+                        item_id.as_ref(),
+                        None,
+                    )?;
                     if delta.is_empty() {
                         let _ = acc.push_healed_text_delta(key, item_id.as_ref(), "");
                     } else {
@@ -441,8 +446,12 @@ async fn process_sse_frame(
             let output_index = parse_output_index(&payload)?;
             let item_id = parse_non_call_item_id(payload.get("item_id").and_then(Value::as_str));
             if guards.has_healer() {
-                let key =
-                    acc.resolve_item_key(OutputItemKind::Text, output_index, item_id.as_ref())?;
+                let key = acc.resolve_item_key(
+                    OutputItemKind::Text,
+                    output_index,
+                    item_id.as_ref(),
+                    None,
+                )?;
                 if guards.was_text_item_healed(key) {
                     if let Some(tail) = guards.flush_healer_for_item(key)? {
                         apply_healed_chunk(key, item_id.as_ref(), tail, acc, sink).await?;
@@ -499,6 +508,7 @@ async fn process_sse_frame(
                     OutputItemKind::Reasoning,
                     output_index,
                     item_id.as_ref(),
+                    None,
                 )?;
                 acc.push_streamed_delta(
                     StreamedTextKind::Reasoning,
@@ -530,6 +540,7 @@ async fn process_sse_frame(
                     OutputItemKind::Reasoning,
                     output_index,
                     item_id.as_ref(),
+                    None,
                 )?;
                 acc.finish_streamed_text(
                     StreamedTextKind::Reasoning,
@@ -585,21 +596,25 @@ async fn process_sse_frame(
                     return Ok(false);
                 }
                 if let Some(kind) = item_kind(item) {
+                    let output_index = parse_output_index(&payload)?;
                     let item_id =
                         parse_item_id_for_kind(item.get("id").and_then(Value::as_str), kind)?;
-                    let target_key = acc.resolve_item_key(
-                        kind,
-                        parse_output_index(&payload)?,
-                        item_id.as_ref(),
-                    )?;
+                    let call_id = (kind == OutputItemKind::FunctionCall)
+                        .then(|| item.get("call_id").and_then(Value::as_str))
+                        .flatten();
+                    let target_key =
+                        acc.resolve_item_key(kind, output_index, item_id.as_ref(), call_id)?;
                     ingest_output_item(
                         acc,
-                        target_key,
-                        kind,
-                        item_id.as_ref(),
+                        OutputItemTarget {
+                            slot_key: target_key,
+                            event_output_index: output_index,
+                            kind,
+                            item_id: item_id.as_ref(),
+                            is_final: false,
+                        },
                         item,
                         id_alloc,
-                        false,
                     )?;
                 }
             }
@@ -614,7 +629,24 @@ async fn process_sse_frame(
             let output_index = parse_output_index(&payload)?;
             let item_id = parse_call_item_id(payload.get("item_id").and_then(Value::as_str))?;
 
-            let call = acc.pending_call(output_index, item_id.as_ref(), id_alloc)?;
+            let (key, call) = acc.pending_call(output_index, item_id.as_ref(), id_alloc)?;
+            if call.final_arguments.is_some()
+                && output_index.is_some_and(|idx| idx != key.output_index)
+                && !delta.is_empty()
+            {
+                return Err(malformed_correlation(
+                    MalformedCorrelationKind::DuplicateCallId,
+                    vec![call.logical_call_id],
+                    call.raw_call_id.as_deref(),
+                    &format!(
+                        "repeated function call `{}` ({}) streamed arguments at output_index {} after final arguments were already recorded at output_index {}; batch rejected before execution",
+                        call.tool_name,
+                        call.logical_call_id,
+                        output_index.unwrap_or(key.output_index),
+                        key.output_index
+                    ),
+                ));
+            }
             call.arguments_buf.push_str(delta);
             let logical_call_id = call.logical_call_id;
             if !delta.is_empty() {
@@ -642,7 +674,8 @@ async fn process_sse_frame(
                 .filter(|args| !args.is_empty());
             let done_name = payload.get("name").and_then(Value::as_str);
 
-            let call = acc.pending_call(output_index, item_id.as_ref(), id_alloc)?;
+            let (key, call) = acc.pending_call(output_index, item_id.as_ref(), id_alloc)?;
+            call.check_repeated_call_conflict(key, output_index, done_args, done_name)?;
             if let Some(args) = done_args {
                 call.final_arguments = Some(args.to_owned());
             }
@@ -685,13 +718,14 @@ async fn process_sse_frame(
                 }
 
                 if let Some(kind) = item_kind(item) {
+                    let output_index = parse_output_index(&payload)?;
                     let item_id =
                         parse_item_id_for_kind(item.get("id").and_then(Value::as_str), kind)?;
-                    let target_key = acc.resolve_item_key(
-                        kind,
-                        parse_output_index(&payload)?,
-                        item_id.as_ref(),
-                    )?;
+                    let call_id = (kind == OutputItemKind::FunctionCall)
+                        .then(|| item.get("call_id").and_then(Value::as_str))
+                        .flatten();
+                    let target_key =
+                        acc.resolve_item_key(kind, output_index, item_id.as_ref(), call_id)?;
                     if kind == OutputItemKind::Text
                         && guards.has_healer()
                         && guards.was_text_item_healed(target_key)
@@ -703,12 +737,15 @@ async fn process_sse_frame(
                     } else {
                         ingest_output_item(
                             acc,
-                            target_key,
-                            kind,
-                            item_id.as_ref(),
+                            OutputItemTarget {
+                                slot_key: target_key,
+                                event_output_index: output_index,
+                                kind,
+                                item_id: item_id.as_ref(),
+                                is_final: true,
+                            },
                             item,
                             id_alloc,
-                            true,
                         )?;
                         guards
                             .finalize_ingested_item(acc, kind, target_key, false, sink)
@@ -723,6 +760,9 @@ async fn process_sse_frame(
             }
         }
 
+        // `response.cancelled` is not listed for foreground (non-background) streams in the
+        // Foundry or OpenAI references; handled defensively so proxies or future API extensions
+        // emitting it still suppress tool calls and continuations.
         "response.completed" | "response.incomplete" | "response.cancelled" => {
             let response = payload.get("response").unwrap_or(&payload);
             let suppress_healer_flush = acc.is_isolated_or_aborted()

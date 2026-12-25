@@ -3,191 +3,15 @@
 
 use std::collections::{BTreeMap, HashMap, btree_map::Entry};
 
-use oms_contracts::{LogicalCallId, ProviderItemId, TokenUsage};
-use serde_json::Value;
+use oms_contracts::{ProviderItemId, TokenUsage};
 
 use super::finish::is_cancelled_or_unexpected_status;
+pub(super) use super::slot::{
+    OutputItemKind, OutputItemState, OutputItemTarget, OutputSlotKey, PendingFunctionCall,
+    StreamedTextKind, item_kind, parse_call_item_id, parse_item_id_for_kind,
+    parse_non_call_item_id,
+};
 use crate::{config::LogicalCallIdAllocator, error::AzureError, replay::encrypted_content};
-
-/// Deterministic storage key for an output item.
-///
-/// Server events identify items by `output_index`. When a colliding item of a different kind
-/// arrives at an already-occupied `output_index`, it receives `(output_index, collision_slot)`
-/// with the next free `collision_slot` so it never steals a subsequent server `output_index`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) struct OutputSlotKey {
-    pub(super) output_index: usize,
-    pub(super) collision_slot: usize,
-}
-
-impl OutputSlotKey {
-    pub(super) const fn primary(output_index: usize) -> Self {
-        Self {
-            output_index,
-            collision_slot: 0,
-        }
-    }
-}
-
-impl std::fmt::Display for OutputSlotKey {
-    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.collision_slot == 0 {
-            write!(fmt, "{}", self.output_index)
-        } else {
-            write!(fmt, "{}.{}", self.output_index, self.collision_slot)
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum OutputItemKind<'a> {
-    Text,
-    Reasoning,
-    FunctionCall,
-    ProviderCall(&'a str),
-}
-
-impl<'a> OutputItemKind<'a> {
-    pub(super) fn from_wire_type(item_type: &'a str) -> Option<Self> {
-        match item_type {
-            "message" => Some(Self::Text),
-            "reasoning" => Some(Self::Reasoning),
-            "function_call" => Some(Self::FunctionCall),
-            "web_search_call"
-            | "file_search_call"
-            | "code_interpreter_call"
-            | "computer_call"
-            | "image_generation_call" => Some(Self::ProviderCall(item_type)),
-            _ => None,
-        }
-    }
-
-    pub(super) const fn is_call(self) -> bool {
-        matches!(self, Self::FunctionCall | Self::ProviderCall(_))
-    }
-
-    const fn streamed_text_kind(self) -> Option<StreamedTextKind> {
-        match self {
-            Self::Text => Some(StreamedTextKind::Text),
-            Self::Reasoning => Some(StreamedTextKind::Reasoning),
-            Self::FunctionCall | Self::ProviderCall(_) => None,
-        }
-    }
-}
-
-/// Supported item kind extracted from a wire output item object.
-pub(super) fn item_kind(item: &Value) -> Option<OutputItemKind<'_>> {
-    item.get("type")
-        .and_then(Value::as_str)
-        .and_then(OutputItemKind::from_wire_type)
-}
-
-#[derive(Debug, Clone)]
-pub(super) enum OutputItemState {
-    Text {
-        text: String,
-        has_id: bool,
-        closed: bool,
-    },
-    Reasoning {
-        text: String,
-        signature: Option<String>,
-        /// Exact JSON text of the complete item, when it has encrypted content.
-        signed_item: Option<String>,
-        has_id: bool,
-        closed: bool,
-    },
-    FunctionCall(PendingFunctionCall),
-    ProviderCall {
-        logical_call_id: LogicalCallId,
-        provider_item_id: Option<ProviderItemId>,
-        tool_name: String,
-        arguments_json: Value,
-    },
-}
-
-impl OutputItemState {
-    pub(super) fn matches_kind(&self, kind: OutputItemKind<'_>) -> bool {
-        match (self, kind) {
-            (Self::Text { .. }, OutputItemKind::Text)
-            | (Self::Reasoning { .. }, OutputItemKind::Reasoning)
-            | (Self::FunctionCall(_), OutputItemKind::FunctionCall) => true,
-            (Self::ProviderCall { tool_name, .. }, OutputItemKind::ProviderCall(expected)) => {
-                tool_name == expected
-            }
-            _ => false,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct PendingFunctionCall {
-    pub(super) logical_call_id: LogicalCallId,
-    pub(super) raw_call_id: Option<String>,
-    pub(super) provider_item_id: Option<ProviderItemId>,
-    pub(super) tool_name: String,
-    pub(super) arguments_buf: String,
-    pub(super) final_arguments: Option<String>,
-}
-
-impl PendingFunctionCall {
-    /// JSON text of the arguments: the complete ones, or else the parts that arrived.
-    pub(super) fn arguments(&self) -> &str {
-        self.final_arguments
-            .as_deref()
-            .unwrap_or(&self.arguments_buf)
-            .trim()
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum StreamedTextKind {
-    Text,
-    Reasoning,
-}
-
-impl StreamedTextKind {
-    const fn into_item_kind(self) -> OutputItemKind<'static> {
-        match self {
-            Self::Text => OutputItemKind::Text,
-            Self::Reasoning => OutputItemKind::Reasoning,
-        }
-    }
-}
-
-/// Normalize and strictly validate a raw provider item ID for host or hosted tool calls,
-/// whose [`ProviderItemId`] is persisted in `ToolCallSpec` and correlation replay metadata.
-pub(super) fn parse_call_item_id(raw: Option<&str>) -> Result<Option<ProviderItemId>, AzureError> {
-    raw.map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(ProviderItemId::new)
-        .transpose()
-        .map_err(AzureError::from)
-}
-
-/// Normalize an optional provider item ID for non-call items (messages and reasoning).
-///
-/// For non-call items the ID is only a transient stream-correlation hint and is never
-/// persisted into tool-call correlation metadata; an ID that exceeds `ProviderItemId`'s
-/// 256-byte contract limit is treated as absent rather than failing the whole turn.
-pub(super) fn parse_non_call_item_id(raw: Option<&str>) -> Option<ProviderItemId> {
-    raw.map(str::trim)
-        .filter(|id| !id.is_empty())
-        .and_then(|id| ProviderItemId::new(id).ok())
-}
-
-/// Parse an item ID strictly for tool calls, or fall back to `None` when a non-call item's ID
-/// exceeds the contract bound.
-pub(super) fn parse_item_id_for_kind(
-    raw: Option<&str>,
-    kind: OutputItemKind<'_>,
-) -> Result<Option<ProviderItemId>, AzureError> {
-    if kind.is_call() {
-        parse_call_item_id(raw)
-    } else {
-        Ok(parse_non_call_item_id(raw))
-    }
-}
 
 #[derive(Debug, Default)]
 #[expect(
@@ -268,7 +92,51 @@ impl StreamAccumulator {
         &self,
         output_index: usize,
         kind: OutputItemKind<'_>,
+        item_id: Option<&ProviderItemId>,
+        call_id: Option<&str>,
     ) -> Option<OutputSlotKey> {
+        if kind == OutputItemKind::FunctionCall {
+            let incoming_cid = call_id.map(str::trim).filter(|text| !text.is_empty());
+            if let Some(cid) = incoming_cid {
+                if let Some(key) = self
+                    .items
+                    .range(Self::slot_range(output_index))
+                    .rev()
+                    .find_map(|(&key, state)| match state {
+                        OutputItemState::FunctionCall(fc)
+                            if fc.raw_call_id.as_deref().map(str::trim) == Some(cid) =>
+                        {
+                            Some(key)
+                        }
+                        _ => None,
+                    })
+                {
+                    return Some(key);
+                }
+            }
+            return self
+                .items
+                .range(Self::slot_range(output_index))
+                .rev()
+                .find_map(|(&key, state)| {
+                    let OutputItemState::FunctionCall(fc) = state else {
+                        return None;
+                    };
+                    let existing_cid = fc
+                        .raw_call_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty());
+                    let distinct_call = item_id.is_some_and(|inc_id| {
+                        fc.provider_item_id
+                            .as_ref()
+                            .is_some_and(|ex_id| ex_id != inc_id)
+                    }) && incoming_cid.is_some_and(|inc_cid| {
+                        existing_cid.is_some_and(|ex_cid| ex_cid != inc_cid)
+                    });
+                    (!distinct_call).then_some(key)
+                });
+        }
         self.items
             .range(Self::slot_range(output_index))
             .rev()
@@ -323,9 +191,11 @@ impl StreamAccumulator {
     /// 1. Known `item_id` in `item_id_to_index` (when the existing slot matches `kind`), checked
     ///    before using an explicit `output_index` so deltas that omitted `output_index` merge
     ///    with a later `output_item.done` carrying one.
-    /// 2. Explicit `output_index`: reuse a matching slot at `(output_index, *)` if present,
-    ///    otherwise allocate `(output_index, 0)` when free or the next collision slot
-    ///    `(output_index, n)` so colliding items never steal a subsequent server `output_index`.
+    /// 2. Explicit `output_index`: reuse a matching slot at `(output_index, *)` if present
+    ///    (for `FunctionCall`, allocating a new collision slot when both `item_id` and `call_id`
+    ///    differ from existing calls at that index), otherwise allocate `(output_index, 0)` when
+    ///    free or the next collision slot `(output_index, n)` so colliding items never steal a
+    ///    subsequent server `output_index`.
     /// 3. Missing `output_index`: for text/reasoning items, reuse the latest open item of the
     ///    same kind (requiring no ID when an unknown `item_id` is supplied, or any open item
     ///    when `item_id` is absent); otherwise allocate the next free primary index.
@@ -334,6 +204,7 @@ impl StreamAccumulator {
         kind: OutputItemKind<'_>,
         output_index: Option<usize>,
         item_id: Option<&ProviderItemId>,
+        call_id: Option<&str>,
     ) -> Result<OutputSlotKey, AzureError> {
         if let Some(id) = item_id {
             if let Some(&key) = self.item_id_to_index.get(id) {
@@ -348,7 +219,7 @@ impl StreamAccumulator {
         }
 
         if let Some(idx) = output_index {
-            if let Some(key) = self.matching_slot_at(idx, kind) {
+            if let Some(key) = self.matching_slot_at(idx, kind, item_id, call_id) {
                 return Ok(key);
             }
             return self.next_collision_key(idx);
@@ -381,7 +252,7 @@ impl StreamAccumulator {
         output_index: Option<usize>,
         item_id: Option<&ProviderItemId>,
     ) -> Result<&mut String, AzureError> {
-        let key = self.resolve_item_key(kind.into_item_kind(), output_index, item_id)?;
+        let key = self.resolve_item_key(kind.into_item_kind(), output_index, item_id, None)?;
         self.items.entry(key).or_insert_with(|| match kind {
             StreamedTextKind::Text => OutputItemState::Text {
                 text: String::new(),
@@ -430,7 +301,9 @@ impl StreamAccumulator {
                 return;
             }
         }
-        if let Some(key) = output_index.and_then(|idx| self.matching_slot_at(idx, item_kind)) {
+        if let Some(key) =
+            output_index.and_then(|idx| self.matching_slot_at(idx, item_kind, Some(id), None))
+        {
             self.record_item_id(Some(id), key);
         }
     }
@@ -527,15 +400,17 @@ impl StreamAccumulator {
         Ok(())
     }
 
-    /// The call that an argument event names. Its arguments can arrive before the event that
-    /// announces it, so an unknown call is created here.
+    /// The call that an argument event names, together with its resolved [`OutputSlotKey`].
+    /// Its arguments can arrive before the event that announces it, so an unknown call is created
+    /// here.
     pub(super) fn pending_call(
         &mut self,
         output_index: Option<usize>,
         item_id: Option<&ProviderItemId>,
         id_alloc: &LogicalCallIdAllocator,
-    ) -> Result<&mut PendingFunctionCall, AzureError> {
-        let key = self.resolve_item_key(OutputItemKind::FunctionCall, output_index, item_id)?;
+    ) -> Result<(OutputSlotKey, &mut PendingFunctionCall), AzureError> {
+        let key =
+            self.resolve_item_key(OutputItemKind::FunctionCall, output_index, item_id, None)?;
         if let Entry::Vacant(vac) = self.items.entry(key) {
             let logical_call_id = id_alloc.allocate()?;
             vac.insert(OutputItemState::FunctionCall(PendingFunctionCall {
@@ -556,7 +431,7 @@ impl StreamAccumulator {
         if call.provider_item_id.is_none() {
             call.provider_item_id = item_id.cloned();
         }
-        Ok(call)
+        Ok((key, call))
     }
 
     /// Keep the exact text of a complete reasoning item with encrypted content.

@@ -19,8 +19,8 @@ use oms_contracts::{
 };
 use oms_provider_azure::{
     AzureError, AzureOpenAiResponsesConfig, AzureOpenAiResponsesProvider, AzureReasoningEffort,
-    FixedClock, InMemoryContributionResolver, InMemoryReplayPayloadStore, ReplayPayloadStore,
-    RetryPolicy, model_family,
+    FixedClock, InMemoryContributionResolver, InMemoryReplayPayloadStore, MalformedCorrelationKind,
+    ReplayPayloadStore, RetryPolicy, model_family,
 };
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
 use serde_json::{Value, json};
@@ -1369,7 +1369,7 @@ async fn text_events_without_output_index_do_not_drop_text_after_earlier_items()
 }
 
 #[tokio::test]
-async fn cancelled_or_aborted_responses_turn_suppresses_host_tool_calls() {
+async fn cancelled_responses_suppress_host_tool_calls_and_continuations() {
     let has_proposed_tool = |events: &[ProviderEvent]| {
         events
             .iter()
@@ -1419,27 +1419,7 @@ async fn cancelled_or_aborted_responses_turn_suppresses_host_tool_calls() {
         assert!(!has_proposed_tool(&events));
     }
 
-    // Non-terminal (`queued`, `in_progress`) and unknown statuses return a typed provider failure
-    // and never propose tool calls or emit `Completed`.
-    for status in ["queued", "in_progress", "aborted"] {
-        for arguments in ["", "{\"force\":", "{\"force\":true}"] {
-            let (result, events) = run_body(&json_response(status, arguments)).await;
-            assert!(
-                matches!(
-                    result,
-                    Err(AzureError::ProviderResponseFailed {
-                        code: Some(ref code),
-                        ..
-                    }) if code == status
-                ),
-                "status={status} args={arguments} got={result:?}"
-            );
-            assert!(!has_finished(&events), "status={status} args={arguments}");
-        }
-    }
-
-    // `status: "incomplete"` with `reason: "cancelled"` suppresses host tool calls cleanly, while
-    // an unexpected incomplete reason fails the turn rather than returning an empty success.
+    // `status: "incomplete"` with `reason: "cancelled"` suppresses host tool calls cleanly.
     let incomplete_cancelled = json!({
         "id": "resp_inc",
         "status": "incomplete",
@@ -1457,37 +1437,8 @@ async fn cancelled_or_aborted_responses_turn_suppresses_host_tool_calls() {
     assert_eq!(result.continuation, None);
     assert!(!has_proposed_tool(&events));
 
-    let incomplete_unknown = json!({
-        "id": "resp_inc",
-        "status": "incomplete",
-        "incomplete_details": {"reason": "upstream_error"},
-        "output": [{
-            "id": "fc_1", "type": "function_call", "call_id": "call_1",
-            "name": "cleanup", "arguments": "{\"force\":true}"
-        }]
-    })
-    .to_string();
-    let (result, events) = run_body(&incomplete_unknown).await;
-    assert!(matches!(
-        result,
-        Err(AzureError::ProviderResponseFailed {
-            code: Some(ref code),
-            ..
-        }) if code == "upstream_error"
-    ));
-    assert!(!has_finished(&events));
-
-    // Blank or whitespace-only `status` must not regress to Error or drop valid tool calls.
-    for blank in ["", "   "] {
-        let (result, events) = run_body(&json_response(blank, "{\"force\":true}")).await;
-        let result = result.unwrap();
-        assert_eq!(result.finish_reason, ProviderFinishReason::ToolCalls);
-        assert_eq!(result.tool_calls.len(), 1);
-        assert!(has_proposed_tool(&events));
-    }
-
-    // Streaming `response.cancelled` (with or without trailing `[DONE]`) keeps partial text,
-    // suppresses host tool calls, and drops continuation.
+    // Defensive streaming `response.cancelled` (with or without trailing `[DONE]`) keeps partial
+    // text, suppresses host tool calls, and drops continuation.
     for arguments in ["", "{\"force\":true}"] {
         let partial = frame(&json!({
             "type": "response.output_text.delta", "output_index": 0, "delta": "Partial"
@@ -1515,6 +1466,134 @@ async fn cancelled_or_aborted_responses_turn_suppresses_host_tool_calls() {
             assert_eq!(result.continuation, None);
             assert!(!has_proposed_tool(&events));
         }
+    }
+}
+
+#[tokio::test]
+async fn documented_incomplete_limit_reasons_preserve_streamed_text_with_length_finish() {
+    for reason in [
+        "max_output_tokens",
+        "max_messages",
+        "reasoning_deadline_exceeded",
+    ] {
+        let body = [
+            frame(&json!({
+                "type": "response.output_text.delta", "output_index": 0, "delta": "Partial "
+            })),
+            frame(&json!({
+                "type": "response.output_text.delta", "output_index": 0, "delta": "answer"
+            })),
+            frame(&json!({
+                "type": "response.incomplete",
+                "response": {
+                    "id": "resp_limit",
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": reason}
+                }
+            })),
+        ]
+        .concat();
+        let (result, events) = run_body(&body).await;
+        let result = result.unwrap_or_else(|err| panic!("reason={reason} failed: {err:?}"));
+        assert_eq!(
+            result.finish_reason,
+            ProviderFinishReason::Length,
+            "reason={reason}"
+        );
+        assert_eq!(
+            result.assistant_content,
+            [text("Partial answer")],
+            "reason={reason}"
+        );
+        assert!(has_finished(&events), "reason={reason}");
+    }
+}
+
+#[tokio::test]
+async fn non_terminal_and_unknown_response_statuses_fail_closed() {
+    let json_response = |status: &str, arguments: &str| {
+        json!({
+            "id": "resp_1",
+            "status": status,
+            "output": [{
+                "id": "fc_1", "type": "function_call", "call_id": "call_1",
+                "name": "cleanup", "arguments": arguments
+            }]
+        })
+        .to_string()
+    };
+
+    for status in ["queued", "in_progress", "aborted"] {
+        for arguments in ["", "{\"force\":", "{\"force\":true}"] {
+            let (result, events) = run_body(&json_response(status, arguments)).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(AzureError::ProviderResponseFailed {
+                        code: Some(ref code),
+                        ref message,
+                    }) if code == status && message.contains(status)
+                ),
+                "status={status} args={arguments} got={result:?}"
+            );
+            assert!(!has_finished(&events), "status={status} args={arguments}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn unexpected_incomplete_reasons_fail_closed_with_reason_code() {
+    for (status, reason) in [
+        ("incomplete", "upstream_error"),
+        ("incomplete", "steered"),
+        ("completed", "upstream_error"),
+    ] {
+        let body = json!({
+            "id": "resp_inc",
+            "status": status,
+            "incomplete_details": {"reason": reason},
+            "output": [{
+                "id": "fc_1", "type": "function_call", "call_id": "call_1",
+                "name": "cleanup", "arguments": "{\"force\":true}"
+            }]
+        })
+        .to_string();
+        let (result, events) = run_body(&body).await;
+        assert!(
+            matches!(
+                result,
+                Err(AzureError::ProviderResponseFailed {
+                    code: Some(ref code),
+                    ref message,
+                }) if code == reason && message.contains(reason)
+            ),
+            "status={status} reason={reason} got={result:?}"
+        );
+        assert!(!has_finished(&events), "status={status} reason={reason}");
+    }
+}
+
+#[tokio::test]
+async fn blank_response_status_preserves_valid_tool_calls() {
+    for blank in ["", "   "] {
+        let body = json!({
+            "id": "resp_blank",
+            "status": blank,
+            "output": [{
+                "id": "fc_1", "type": "function_call", "call_id": "call_1",
+                "name": "cleanup", "arguments": "{\"force\":true}"
+            }]
+        })
+        .to_string();
+        let (result, events) = run_body(&body).await;
+        let result = result.unwrap();
+        assert_eq!(result.finish_reason, ProviderFinishReason::ToolCalls);
+        assert_eq!(result.tool_calls.len(), 1);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ProviderEvent::ToolCallProposed(_)))
+        );
     }
 }
 
@@ -2091,5 +2170,466 @@ async fn streamed_deltas_without_output_index_merge_with_done_item_carrying_expl
             .replay_attachments
             .iter()
             .any(|attachment| attachment.replay_mode == ReplayMode::SignedBlock)
+    );
+}
+
+#[tokio::test]
+async fn repeated_function_call_with_different_output_index_and_arguments_is_rejected_as_duplicate()
+{
+    let call_first_done = frame(&json!({
+        "type": "response.output_item.done", "output_index": 0,
+        "item": {
+            "type": "function_call", "id": "fc_1", "call_id": "call_1",
+            "name": "read_file", "arguments": "{\"path\":\"a.rs\"}"
+        }
+    }));
+    let call_second_done = frame(&json!({
+        "type": "response.output_item.done", "output_index": 1,
+        "item": {
+            "type": "function_call", "id": "fc_1", "call_id": "call_1",
+            "name": "read_file", "arguments": "{\"path\":\"b.rs\"}"
+        }
+    }));
+
+    // 1. Repeated `output_item.done` with same item_id + call_id at another output_index and
+    // different arguments must fail with `DuplicateCallId` regardless of `response.completed.output`.
+    for completed in [
+        frame(
+            &json!({"type": "response.completed", "response": {"id": "resp_1", "status": "completed"}}),
+        ),
+        frame(&json!({
+            "type": "response.completed",
+            "response": {"id": "resp_1", "status": "completed", "output": []}
+        })),
+        frame(&json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_1", "status": "completed",
+                "output": [{
+                    "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                    "name": "read_file", "arguments": "{\"path\":\"b.rs\"}"
+                }]
+            }
+        })),
+    ] {
+        let body = [call_first_done.as_str(), &call_second_done, &completed].concat();
+        let (result, events) = run_body(&body).await;
+        assert!(
+            matches!(
+                result,
+                Err(AzureError::MalformedNativeCorrelation {
+                    kind: MalformedCorrelationKind::DuplicateCallId,
+                    ..
+                })
+            ),
+            "expected DuplicateCallId for repeated call, got {result:?}"
+        );
+        assert!(!has_finished(&events));
+    }
+
+    // 2. Repeated `function_call_arguments.done` at another output_index with different arguments
+    // also fails closed with `DuplicateCallId`.
+    let repeated_args_done = [
+        frame(&json!({
+            "type": "response.output_item.added", "output_index": 0,
+            "item": {
+                "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                "name": "read_file", "arguments": ""
+            }
+        })),
+        frame(&json!({
+            "type": "response.function_call_arguments.done", "output_index": 0,
+            "item_id": "fc_1", "arguments": "{\"path\":\"a.rs\"}"
+        })),
+        frame(&json!({
+            "type": "response.function_call_arguments.done", "output_index": 1,
+            "item_id": "fc_1", "arguments": "{\"path\":\"b.rs\"}"
+        })),
+        frame(&json!({"type": "response.completed", "response": {"id": "resp_1", "status": "completed"}})),
+    ]
+    .concat();
+    let (result, events) = run_body(&repeated_args_done).await;
+    assert!(matches!(
+        result,
+        Err(AzureError::MalformedNativeCorrelation {
+            kind: MalformedCorrelationKind::DuplicateCallId,
+            ..
+        })
+    ));
+    assert!(!has_finished(&events));
+
+    // 3. Streaming argument deltas at another output_index after final arguments were recorded
+    // also fails closed with `DuplicateCallId`.
+    let repeated_args_delta = [
+        call_first_done.as_str(),
+        &frame(&json!({
+            "type": "response.function_call_arguments.delta", "output_index": 1,
+            "item_id": "fc_1", "delta": "{\"path\":\"b.rs\"}"
+        })),
+        &frame(&json!({"type": "response.completed", "response": {"id": "resp_1", "status": "completed"}})),
+    ]
+    .concat();
+    let (result, events) = run_body(&repeated_args_delta).await;
+    assert!(matches!(
+        result,
+        Err(AzureError::MalformedNativeCorrelation {
+            kind: MalformedCorrelationKind::DuplicateCallId,
+            ..
+        })
+    ));
+    assert!(!has_finished(&events));
+
+    // 4. Legitimate index drift (e.g. announced at index 0, finished at index 1 with the same
+    // arguments) remains accepted and executes once.
+    let same_args_drifted_index = [
+        frame(&json!({
+            "type": "response.output_item.added", "output_index": 0,
+            "item": {
+                "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                "name": "read_file", "arguments": ""
+            }
+        })),
+        frame(&json!({
+            "type": "response.function_call_arguments.done", "output_index": 0,
+            "item_id": "fc_1", "arguments": "{\"path\":\"a.rs\"}"
+        })),
+        frame(&json!({
+            "type": "response.output_item.done", "output_index": 1,
+            "item": {
+                "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                "name": "read_file", "arguments": "{ \"path\": \"a.rs\" }"
+            }
+        })),
+        frame(&json!({"type": "response.completed", "response": {"id": "resp_1", "status": "completed"}})),
+    ]
+    .concat();
+    let (result, _) = run_body(&same_args_drifted_index).await;
+    let result = result.unwrap();
+    assert_eq!(result.tool_calls.len(), 1);
+    assert_eq!(result.tool_calls[0].arguments_json, json!({"path": "a.rs"}));
+}
+
+#[tokio::test]
+async fn parallel_function_calls_reusing_same_output_index_preserve_both_when_ids_differ() {
+    let completed = frame(&json!({
+        "type": "response.completed",
+        "response": {
+            "id": "resp_1", "status": "completed",
+            "output": [
+                {
+                    "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                    "name": "read_file", "arguments": "{\"path\":\"a.rs\"}"
+                },
+                {
+                    "type": "function_call", "id": "fc_2", "call_id": "call_2",
+                    "name": "list_dir", "arguments": "{\"path\":\"src\"}"
+                }
+            ]
+        }
+    }));
+
+    // Parallel calls sharing `output_index: 0` with distinct `(item_id, call_id)` get separate
+    // collision slots and keep their streamed arguments isolated.
+    let parallel_same_index = [
+        frame(&json!({
+            "type": "response.output_item.added", "output_index": 0,
+            "item": {
+                "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                "name": "read_file", "arguments": ""
+            }
+        })),
+        frame(&json!({
+            "type": "response.function_call_arguments.delta", "output_index": 0,
+            "item_id": "fc_1", "delta": "{\"path\":\"a.rs\"}"
+        })),
+        frame(&json!({
+            "type": "response.output_item.done", "output_index": 0,
+            "item": {
+                "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                "name": "read_file", "arguments": "{\"path\":\"a.rs\"}"
+            }
+        })),
+        frame(&json!({
+            "type": "response.output_item.added", "output_index": 0,
+            "item": {
+                "type": "function_call", "id": "fc_2", "call_id": "call_2",
+                "name": "list_dir", "arguments": ""
+            }
+        })),
+        frame(&json!({
+            "type": "response.function_call_arguments.delta", "output_index": 0,
+            "item_id": "fc_2", "delta": "{\"path\":\"src\"}"
+        })),
+        frame(&json!({
+            "type": "response.output_item.done", "output_index": 0,
+            "item": {
+                "type": "function_call", "id": "fc_2", "call_id": "call_2",
+                "name": "list_dir", "arguments": "{\"path\":\"src\"}"
+            }
+        })),
+        completed,
+    ]
+    .concat();
+    let (result, _) = run_body(&parallel_same_index).await;
+    let result = result.unwrap();
+    assert_eq!(result.tool_calls.len(), 2);
+    assert_eq!(
+        result.tool_calls[0].provider_call_id,
+        Some(ProviderCallId::new("call_1").unwrap())
+    );
+    assert_eq!(result.tool_calls[0].arguments_json, json!({"path": "a.rs"}));
+    assert_eq!(
+        result.tool_calls[1].provider_call_id,
+        Some(ProviderCallId::new("call_2").unwrap())
+    );
+    assert_eq!(result.tool_calls[1].arguments_json, json!({"path": "src"}));
+
+    // Reasoning deltas with rotating item_ids at the same output_index (LiteLLM behavior) still
+    // coalesce into a single reasoning item rather than splitting into collision slots.
+    let rotating_reasoning_ids = [
+        frame(&json!({
+            "type": "response.reasoning_summary_text.delta", "output_index": 0, "item_id": "rs_a",
+            "delta": "Step 1. "
+        })),
+        frame(&json!({
+            "type": "response.reasoning_summary_text.delta", "output_index": 0, "item_id": "rs_b",
+            "delta": "Step 2."
+        })),
+        frame(&json!({"type": "response.completed", "response": {"id": "resp_1", "status": "completed"}})),
+    ]
+    .concat();
+    let (result, _) = run_body(&rotating_reasoning_ids).await;
+    assert_eq!(
+        result.unwrap().assistant_content,
+        [ContentBlock::Reasoning {
+            text: "Step 1. Step 2.".to_owned(),
+            signature: None,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn real_server_omitted_and_colliding_output_index_streams_preserve_all_items() {
+    // 1. llama.cpp (ggml-org/llama.cpp#30863): omits `output_index` on every stream event.
+    let llama_cpp_stream = [
+        frame(&json!({
+            "type": "response.output_item.added",
+            "item": {"type": "reasoning", "id": "rs_1", "summary": []}
+        })),
+        frame(&json!({
+            "type": "response.reasoning_summary_text.delta", "item_id": "rs_1", "delta": "Check file"
+        })),
+        frame(&json!({
+            "type": "response.output_item.done",
+            "item": {"type": "reasoning", "id": "rs_1", "summary": [{"text": "Check file"}]}
+        })),
+        frame(&json!({
+            "type": "response.output_item.added",
+            "item": {"type": "message", "id": "msg_1", "content": []}
+        })),
+        frame(&json!({
+            "type": "response.output_text.delta", "item_id": "msg_1", "delta": "Reading now."
+        })),
+        frame(&json!({
+            "type": "response.output_item.done",
+            "item": {
+                "type": "message", "id": "msg_1",
+                "content": [{"type": "output_text", "text": "Reading now."}]
+            }
+        })),
+        frame(&json!({
+            "type": "response.output_item.added",
+            "item": {
+                "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                "name": "read_file", "arguments": ""
+            }
+        })),
+        frame(&json!({
+            "type": "response.function_call_arguments.delta", "item_id": "fc_1",
+            "delta": "{\"path\":\"Cargo.toml\"}"
+        })),
+        frame(&json!({
+            "type": "response.output_item.done",
+            "item": {
+                "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                "name": "read_file", "arguments": "{\"path\":\"Cargo.toml\"}"
+            }
+        })),
+        frame(&json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_llama", "status": "completed",
+                "output": [
+                    {"type": "reasoning", "id": "rs_1", "summary": [{"text": "Check file"}]},
+                    {
+                        "type": "message", "id": "msg_1",
+                        "content": [{"type": "output_text", "text": "Reading now."}]
+                    },
+                    {
+                        "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                        "name": "read_file", "arguments": "{\"path\":\"Cargo.toml\"}"
+                    }
+                ]
+            }
+        })),
+    ]
+    .concat();
+    let (llama_res, _) = run_body(&llama_cpp_stream).await;
+    let llama_res = llama_res.unwrap();
+    assert_eq!(llama_res.assistant_content.len(), 3);
+    assert_eq!(llama_res.assistant_content[1], text("Reading now."));
+    assert_eq!(llama_res.tool_calls.len(), 1);
+    assert_eq!(
+        llama_res.tool_calls[0].arguments_json,
+        json!({"path": "Cargo.toml"})
+    );
+
+    // 2. Ollama (ollama/ollama#18798): reuses `output_index: 0` for text and the function call.
+    let ollama_stream = [
+        frame(&json!({
+            "type": "response.output_item.added", "output_index": 0,
+            "item": {"type": "message", "id": "msg_1", "content": []}
+        })),
+        frame(&json!({
+            "type": "response.output_text.delta", "output_index": 0, "item_id": "msg_1",
+            "delta": "Let me inspect that."
+        })),
+        frame(&json!({
+            "type": "response.output_item.done", "output_index": 0,
+            "item": {
+                "type": "message", "id": "msg_1",
+                "content": [{"type": "output_text", "text": "Let me inspect that."}]
+            }
+        })),
+        frame(&json!({
+            "type": "response.output_item.added", "output_index": 0,
+            "item": {
+                "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                "name": "read_file", "arguments": ""
+            }
+        })),
+        frame(&json!({
+            "type": "response.function_call_arguments.delta", "output_index": 0, "item_id": "fc_1",
+            "delta": "{\"path\":\"src/lib.rs\"}"
+        })),
+        frame(&json!({
+            "type": "response.output_item.done", "output_index": 0,
+            "item": {
+                "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                "name": "read_file", "arguments": "{\"path\":\"src/lib.rs\"}"
+            }
+        })),
+        frame(&json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_ollama", "status": "completed",
+                "output": [
+                    {
+                        "type": "message", "id": "msg_1",
+                        "content": [{"type": "output_text", "text": "Let me inspect that."}]
+                    },
+                    {
+                        "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                        "name": "read_file", "arguments": "{\"path\":\"src/lib.rs\"}"
+                    }
+                ]
+            }
+        })),
+    ]
+    .concat();
+    let (ollama_res, _) = run_body(&ollama_stream).await;
+    let ollama_res = ollama_res.unwrap();
+    assert_eq!(ollama_res.assistant_content.len(), 2);
+    assert_eq!(
+        ollama_res.assistant_content[0],
+        text("Let me inspect that.")
+    );
+    assert_eq!(ollama_res.tool_calls.len(), 1);
+    assert_eq!(
+        ollama_res.tool_calls[0].arguments_json,
+        json!({"path": "src/lib.rs"})
+    );
+
+    // 3. 9Router (decolua/9router#2611): uses `output_index: 0` for reasoning, message, and first call.
+    let nine_router_stream = [
+        frame(&json!({
+            "type": "response.output_item.added", "output_index": 0,
+            "item": {"type": "reasoning", "id": "rs_1", "summary": []}
+        })),
+        frame(&json!({
+            "type": "response.reasoning_summary_text.delta", "output_index": 0, "item_id": "rs_1",
+            "delta": "Plan"
+        })),
+        frame(&json!({
+            "type": "response.output_item.done", "output_index": 0,
+            "item": {"type": "reasoning", "id": "rs_1", "summary": [{"text": "Plan"}]}
+        })),
+        frame(&json!({
+            "type": "response.output_item.added", "output_index": 0,
+            "item": {"type": "message", "id": "msg_1", "content": []}
+        })),
+        frame(&json!({
+            "type": "response.output_text.delta", "output_index": 0, "item_id": "msg_1",
+            "delta": "Working on it."
+        })),
+        frame(&json!({
+            "type": "response.output_item.done", "output_index": 0,
+            "item": {
+                "type": "message", "id": "msg_1",
+                "content": [{"type": "output_text", "text": "Working on it."}]
+            }
+        })),
+        frame(&json!({
+            "type": "response.output_item.added", "output_index": 0,
+            "item": {
+                "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                "name": "read_file", "arguments": ""
+            }
+        })),
+        frame(&json!({
+            "type": "response.function_call_arguments.done", "output_index": 0, "item_id": "fc_1",
+            "arguments": "{\"path\":\"README.md\"}"
+        })),
+        frame(&json!({
+            "type": "response.output_item.done", "output_index": 0,
+            "item": {
+                "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                "name": "read_file", "arguments": "{\"path\":\"README.md\"}"
+            }
+        })),
+        frame(&json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_9router", "status": "completed",
+                "output": [
+                    {"type": "reasoning", "id": "rs_1", "summary": [{"text": "Plan"}]},
+                    {
+                        "type": "message", "id": "msg_1",
+                        "content": [{"type": "output_text", "text": "Working on it."}]
+                    },
+                    {
+                        "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                        "name": "read_file", "arguments": "{\"path\":\"README.md\"}"
+                    }
+                ]
+            }
+        })),
+    ]
+    .concat();
+    let (nr_res, _) = run_body(&nine_router_stream).await;
+    let nr_res = nr_res.unwrap();
+    assert_eq!(nr_res.assistant_content.len(), 3);
+    assert_eq!(
+        nr_res.assistant_content[0],
+        ContentBlock::Reasoning {
+            text: "Plan".to_owned(),
+            signature: None,
+        }
+    );
+    assert_eq!(nr_res.assistant_content[1], text("Working on it."));
+    assert_eq!(nr_res.tool_calls.len(), 1);
+    assert_eq!(
+        nr_res.tool_calls[0].arguments_json,
+        json!({"path": "README.md"})
     );
 }
