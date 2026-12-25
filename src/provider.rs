@@ -27,7 +27,7 @@ use oms_provider_support::{
     },
 };
 use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 
 use crate::{
     config::{
@@ -38,7 +38,10 @@ use crate::{
         ContributionResolver, EncodeOptions, EncodedResponsesRequest, RequestReplayStrategy,
         effective_model, encode_azure_responses_request_with_options,
     },
-    error::{AzureError, ERROR_FORMAT, classify_azure_stream_error, names_lost_response},
+    error::{
+        AzureError, ERROR_FORMAT, classify_azure_stream_error, is_final_http_error,
+        names_lost_response,
+    },
     parse::{ParseContext, parse_response_gated, race_receiver_closed},
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
 };
@@ -300,7 +303,7 @@ impl AzureOpenAiResponsesProvider {
     /// `504`/`529` and `Retry-After`) and benign empty-completion retry ONLY before any
     /// observable assistant delta is emitted (`R9`, `R13`). Events are sent as the response
     /// arrives. When the server refuses encrypted reasoning, the request is sent once more
-    /// without it.
+    /// without it. All requests of the turn share one retry budget.
     pub async fn stream_turn_typed(
         &self,
         plan: ProviderRequestPlan,
@@ -320,98 +323,34 @@ impl AzureOpenAiResponsesProvider {
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, AzureError> {
         request_options.validate()?;
-        let connection_epoch = self.connection_epoch();
-        // Snapshot epochs ONCE at turn start so policy/lease changes during backoff fail closed
-        // with StaleEpoch at the broker instead of silently re-authorizing a retry (RFC-0001 §4.3).
-        let epochs = self.epoch_provider.current_epochs();
-        let ack_tracker = TurnAckTracker::new();
-        let mut lost_response = false;
-        let mut omit_reasoning = self.no_encrypted_reasoning.load(Ordering::Relaxed);
-        let mut include_was_rejected = false;
-
-        loop {
-            if event_tx.is_closed() {
-                return Err(AzureError::StreamReceiverClosed);
-            }
-            let mut options = EncodeOptions::new(self.clock.now_unix_ms())
-                .with_connection_epoch(connection_epoch)
-                .with_force_full_history_fallback(lost_response)
-                .with_request_options(&request_options);
-            if !omit_reasoning {
-                options = options.with_replay_store(self.replay_store.as_ref());
-            }
-            if let Some(resolver) = &self.contribution_resolver {
-                options = options.with_contribution_resolver(resolver.as_ref());
-            }
-            if let Some(resolver) = &self.image_resolver {
-                options = options.with_image_resolver(resolver.as_ref());
-            }
-            if let Some(detail) = self.image_detail {
-                options = options.with_image_detail(detail);
-            }
-            let encoded =
-                encode_azure_responses_request_with_options(&self.config, &plan, &options)?;
-
-            let attempt_err = match self
-                .send_encoded_with_retry(
-                    &encoded,
-                    &plan,
-                    connection_epoch,
-                    epochs,
-                    &ack_tracker,
-                    &event_tx,
-                )
-                .await
-            {
-                Ok(result) => {
-                    if include_was_rejected {
-                        self.no_encrypted_reasoning.store(true, Ordering::Relaxed);
-                    }
-                    return Ok(result);
-                }
-                Err(attempt_err) => attempt_err,
-            };
-
-            // Each case changes the next request so that the case cannot occur again,
-            // and never replays after any observable assistant delta was already emitted (R9/R13).
-            if !attempt_err.emitted_any_delta()
-                && encoded.strategy == RequestReplayStrategy::Continuation
-                && attempt_err.error().is_lost_response()
-            {
-                lost_response = true;
-            } else if !attempt_err.emitted_any_delta()
-                && encoded.uses_encrypted_reasoning()
-                && attempt_err.error().is_rejected_reasoning()
-            {
-                omit_reasoning = true;
-                include_was_rejected = encoded.verbatim_input.is_empty();
-            } else {
-                return Err(attempt_err.into_error());
-            }
-        }
-    }
-
-    async fn send_encoded_with_retry(
-        &self,
-        encoded: &EncodedResponsesRequest,
-        plan: &ProviderRequestPlan,
-        connection_epoch: ConnectionEpoch,
-        epochs: EpochSnapshot,
-        ack_tracker: &TurnAckTracker,
-        event_tx: &mpsc::Sender<ProviderEvent>,
-    ) -> Result<ProviderTurnResult, AttemptError> {
         if event_tx.is_closed() {
-            return Err(AttemptError::BeforeOutput(AzureError::StreamReceiverClosed));
+            return Err(AzureError::StreamReceiverClosed);
         }
-        let retry_policy = self.config.retry_policy;
-        let cancel = CancelSignal::never();
 
-        run_pre_delta_turn(
-            &retry_policy,
-            &cancel,
+        let turn = Turn {
+            plan: &plan,
+            request_options: &request_options,
+            connection_epoch: self.connection_epoch(),
+            // Snapshot epochs ONCE at turn start so policy/lease changes during backoff fail closed
+            // with StaleEpoch at the broker instead of silently re-authorizing a retry.
+            epochs: self.epoch_provider.current_epochs(),
+            event_tx: &event_tx,
+        };
+        let refused = Refused {
+            reasoning: self.no_encrypted_reasoning.load(Ordering::Relaxed),
+            ..Refused::default()
+        };
+        let request = Mutex::new(TurnRequest {
+            encoded: self.encode_turn(&turn, refused)?,
+            refused,
+        });
+
+        let result = run_pre_delta_turn(
+            &self.config.retry_policy,
+            &CancelSignal::never(),
             self.clock.as_ref(),
             &TokioRetrySleeper,
-            event_tx,
+            &event_tx,
             |retry_err| match retry_err {
                 PreDeltaRetryError::Cancelled => {
                     AttemptError::BeforeOutput(if event_tx.is_closed() {
@@ -426,36 +365,93 @@ impl AzureOpenAiResponsesProvider {
                 PreDeltaRetryError::Attempt(attempt_err) => attempt_err,
             },
             |closed| AttemptError::BeforeOutput(AzureError::from(closed)),
-            |_attempt_num, _inner_ack| {
-                self.execute_single_attempt(
-                    encoded,
-                    plan,
-                    connection_epoch,
-                    epochs,
-                    event_tx,
-                    ack_tracker.clone(),
-                )
-            },
+            |_attempt_num, ack_tracker| self.send_turn_attempt(&turn, &request, ack_tracker),
         )
         .await
+        .map_err(AttemptError::into_error)?;
+
+        if request.into_inner().refused.include {
+            self.no_encrypted_reasoning.store(true, Ordering::Relaxed);
+        }
+        Ok(result)
+    }
+
+    fn encode_turn(
+        &self,
+        turn: &Turn<'_>,
+        refused: Refused,
+    ) -> Result<EncodedResponsesRequest, AzureError> {
+        let mut options = EncodeOptions::new(self.clock.now_unix_ms())
+            .with_connection_epoch(turn.connection_epoch)
+            .with_force_full_history_fallback(refused.continuation)
+            .with_request_options(turn.request_options);
+        if !refused.reasoning {
+            options = options.with_replay_store(self.replay_store.as_ref());
+        }
+        if let Some(resolver) = &self.contribution_resolver {
+            options = options.with_contribution_resolver(resolver.as_ref());
+        }
+        if let Some(resolver) = &self.image_resolver {
+            options = options.with_image_resolver(resolver.as_ref());
+        }
+        if let Some(detail) = self.image_detail {
+            options = options.with_image_detail(detail);
+        }
+        encode_azure_responses_request_with_options(&self.config, turn.plan, &options)
+    }
+
+    /// Run one attempt of the retry policy.
+    ///
+    /// When the server refuses a part of the request, the request without it is sent inside the
+    /// same attempt. A second run of the retry policy would start with a new budget.
+    async fn send_turn_attempt(
+        &self,
+        turn: &Turn<'_>,
+        request: &Mutex<TurnRequest>,
+        ack_tracker: TurnAckTracker,
+    ) -> PreDeltaAttemptOutcome<PendingTurnCommit, AttemptError> {
+        // Attempts run one after another, so nothing else waits for this lock.
+        let mut request = request.lock().await;
+        let TurnRequest { encoded, refused } = &mut *request;
+
+        loop {
+            let outcome = self
+                .execute_single_attempt(encoded, turn, ack_tracker.clone())
+                .await;
+            let (PreDeltaAttemptOutcome::FatalError(error)
+            | PreDeltaAttemptOutcome::RetryableError { error, .. }) = &outcome
+            else {
+                return outcome;
+            };
+
+            // Never replay after any observable assistant delta was already emitted (R9/R13).
+            if error.emitted_any_delta() || !refused.note(encoded, error.error()) {
+                return outcome;
+            }
+
+            *encoded = match self.encode_turn(turn, *refused) {
+                Ok(next) => next,
+                Err(error) => {
+                    return PreDeltaAttemptOutcome::FatalError(AttemptError::BeforeOutput(error));
+                }
+            };
+        }
     }
 
     async fn execute_single_attempt(
         &self,
         encoded: &EncodedResponsesRequest,
-        plan: &ProviderRequestPlan,
-        connection_epoch: ConnectionEpoch,
-        epochs: EpochSnapshot,
-        event_tx: &mpsc::Sender<ProviderEvent>,
+        turn: &Turn<'_>,
         ack_tracker: TurnAckTracker,
     ) -> PreDeltaAttemptOutcome<PendingTurnCommit, AttemptError> {
+        let event_tx = turn.event_tx;
         if event_tx.is_closed() {
             return PreDeltaAttemptOutcome::FatalError(AttemptError::BeforeOutput(
                 AzureError::StreamReceiverClosed,
             ));
         }
 
-        let http_req = match self.build_http_request_with_epochs(encoded, plan, epochs) {
+        let http_req = match self.build_http_request_with_epochs(encoded, turn.plan, turn.epochs) {
             Ok(req) => req,
             Err(error) => {
                 return PreDeltaAttemptOutcome::FatalError(AttemptError::BeforeOutput(error));
@@ -514,6 +510,13 @@ impl AzureOpenAiResponsesProvider {
                 ));
             }
             let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&error_bytes);
+            // The body can name a reason that no retry can fix, whatever the headers say.
+            let classification =
+                if is_final_http_error(status, provider_code.as_deref(), &body_excerpt) {
+                    RetryableHttpOutcome::NonRetryable { status }
+                } else {
+                    classification
+                };
             let error = AttemptError::BeforeOutput(AzureError::HttpStatus {
                 status,
                 provider_code,
@@ -536,8 +539,8 @@ impl AzureOpenAiResponsesProvider {
         }
 
         let parse_ctx = ParseContext {
-            connection_epoch,
-            turn_id: plan.turn_id,
+            connection_epoch: turn.connection_epoch,
+            turn_id: turn.plan.turn_id,
             covered_entries: encoded.covered_entries.clone(),
             base_projection_digest: encoded.next_projection_digest.clone(),
             compatibility_key: encoded.compatibility_key.clone(),
@@ -588,6 +591,52 @@ impl AzureOpenAiResponsesProvider {
                 }
             }
         }
+    }
+}
+
+/// The values that all requests of one turn share.
+struct Turn<'a> {
+    plan: &'a ProviderRequestPlan,
+    request_options: &'a ModelRequestOptions,
+    connection_epoch: ConnectionEpoch,
+    epochs: EpochSnapshot,
+    event_tx: &'a mpsc::Sender<ProviderEvent>,
+}
+
+/// The next request of a turn.
+struct TurnRequest {
+    encoded: EncodedResponsesRequest,
+    refused: Refused,
+}
+
+/// The parts of a request that the server refused, so that the next request leaves them out.
+#[derive(Debug, Clone, Copy, Default)]
+struct Refused {
+    /// The server lost the response that the request continued.
+    continuation: bool,
+    /// The server refused stored encrypted reasoning, or the wish to get some.
+    reasoning: bool,
+    /// The request had no stored reasoning, so the server refused the wish to get some.
+    include: bool,
+}
+
+impl Refused {
+    /// Note the part of `encoded` that `error` refuses. Returns `false` when there is none.
+    ///
+    /// Each case changes the next request so that the case cannot occur again.
+    fn note(&mut self, encoded: &EncodedResponsesRequest, error: &AzureError) -> bool {
+        if encoded.strategy == RequestReplayStrategy::Continuation && error.is_lost_response() {
+            self.continuation = true;
+            return true;
+        }
+
+        if encoded.uses_encrypted_reasoning() && error.is_rejected_reasoning() {
+            self.reasoning = true;
+            self.include = encoded.verbatim_input.is_empty();
+            return true;
+        }
+
+        false
     }
 }
 
