@@ -1037,6 +1037,48 @@ async fn real_azure_cli_subprocess_enforces_bounded_timeout_and_reaps_child() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn real_azure_cli_subprocess_receives_only_the_explicit_environment_allowlist() {
+    use oms_provider_azure::TokioAzureCliRunner;
+
+    let output = TokioAzureCliRunner
+        .run("env", &[], Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(output.success);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        let key = line.split_once('=').map_or(line, |(key, _)| key);
+        assert!(
+            matches!(
+                key,
+                "PATH"
+                    | "HOME"
+                    | "USERPROFILE"
+                    | "SYSTEMROOT"
+                    | "WINDIR"
+                    | "PATHEXT"
+                    | "COMSPEC"
+                    | "TMPDIR"
+                    | "TEMP"
+                    | "TMP"
+                    | "AZURE_CONFIG_DIR"
+                    | "SSL_CERT_FILE"
+                    | "SSL_CERT_DIR"
+                    | "REQUESTS_CA_BUNDLE"
+                    | "AZURE_CORE_COLLECT_TELEMETRY"
+            ),
+            "unexpected ambient variable inherited by Azure CLI: {key}"
+        );
+    }
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "AZURE_CORE_COLLECT_TELEMETRY=no")
+    );
+}
+
 #[tokio::test]
 async fn auth_chain_caches_fresh_lease_rotates_proactively_revokes_old_handle_and_redacts_secrets()
 {

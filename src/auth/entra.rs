@@ -18,6 +18,7 @@ use super::{
         MAX_AUTH_RESPONSE_BYTES, ZeroizingSecret, is_loopback_host, parse_token_expiry_unix_ms,
         scrub_auth_text, validate_identifier, validate_tenant_id, zeroize_json_string_field,
     },
+    target::{TargetPolicy, resolve_pinned_addrs},
 };
 use crate::{
     config::{AzureAuthKind, validate_base_url_security, validate_raw_url_path_no_traversal},
@@ -117,6 +118,8 @@ pub(super) async fn exchange_service_principal_token(
     let base_path = token_url.path().trim_end_matches('/');
     token_url.set_path(&format!("{base_path}/{tenant_id}/oauth2/v2.0/token"));
 
+    let pinned_addrs = resolve_pinned_addrs(&token_url, TargetPolicy::PublicOrLoopback).await?;
+
     let secret_redactor = EntraSecretRedactionSet::from_client_secret(client_secret);
 
     let encoded_form = Zeroizing::new(
@@ -152,21 +155,24 @@ pub(super) async fn exchange_service_principal_token(
         capability_epoch: epochs.capability_epoch,
     };
 
-    let response = broker.execute_http(request).await.map_err(|sdk_err| {
-        let scrubbed = secret_redactor.scrub(&broker.scrub_diagnostic(&sdk_err.to_string()));
-        match sdk_err {
-            SdkError::CapabilityDenied(_) => AzureError::Auth(format!(
-                "Entra ID Service Principal token exchange denied by broker policy: {scrubbed}"
-            )),
-            SdkError::TimedOut(_) => AzureError::Auth(format!(
-                "Entra ID Service Principal token exchange timed out after {}ms: {scrubbed}",
-                config.entra_timeout_ms
-            )),
-            _ => AzureError::Auth(format!(
-                "Entra ID Service Principal token exchange transport failure: {scrubbed}"
-            )),
-        }
-    })?;
+    let response = broker
+        .execute_http_pinned(request, &pinned_addrs)
+        .await
+        .map_err(|sdk_err| {
+            let scrubbed = secret_redactor.scrub(&broker.scrub_diagnostic(&sdk_err.to_string()));
+            match sdk_err {
+                SdkError::CapabilityDenied(_) => AzureError::Auth(format!(
+                    "Entra ID Service Principal token exchange denied by broker policy: {scrubbed}"
+                )),
+                SdkError::TimedOut(_) => AzureError::Auth(format!(
+                    "Entra ID Service Principal token exchange timed out after {}ms: {scrubbed}",
+                    config.entra_timeout_ms
+                )),
+                _ => AzureError::Auth(format!(
+                    "Entra ID Service Principal token exchange transport failure: {scrubbed}"
+                )),
+            }
+        })?;
 
     let body = Zeroizing::new(response.body);
     if body.len() > MAX_AUTH_RESPONSE_BYTES {
