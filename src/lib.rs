@@ -39,12 +39,27 @@
 //!   mapping `ServiceTier`, `CacheRetention`, and supported `SamplingParams` (`temperature`,
 //!   `top_p`, `max_output_tokens`; omitting unsupported Responses top-level `top_k` and
 //!   `stop`) onto wire requests while keeping `stream_turn` backwards-compatible.
+//! - **Native Azure Entra ID Auth Chain**: 4-tier [`AzureAuthChain`]
+//!   (`AZURE_OPENAI_API_KEY` / `AZURE_OPENAI_BEARER_TOKEN` -> Service Principal
+//!   client-credentials via `login.microsoftonline.com` with `RedirectPolicy::DenyAll` ->
+//!   opt-in `IMDS` `169.254.169.254` with `Metadata: true` -> opt-in `az` CLI fallback)
+//!   registering bearer tokens and API keys strictly through
+//!   [`oms_security_runtime::ScopedHttpCredentialBroker`] with zeroized transient secrets.
+//! - **Remote Compaction (`compact_remote`)**: Azure `OpenAI` Responses `/responses/compact`
+//!   encoding, response parsing, bounded pre-delta retry, and durable
+//!   [`oms_contracts::ReplayMode::NativeCompaction`] attachment storage.
+//! - **Streaming Guard Hooks**: Configurable [`AzureStreamGuards`] wiring
+//!   [`oms_provider_support::ThinkingLoopDetector`] and
+//!   [`oms_provider_support::StreamMarkupHealer`] into SSE and JSON parsing while preserving
+//!   full backwards compatibility when disabled.
 //! - **Streaming**: Events are sent as the response arrives.
 //! - **UTF-8-Safe Chunked SSE Parsing**: Incrementally buffers raw bytes across network
 //!   chunk boundaries so multi-byte UTF-8 characters split across frames decode losslessly.
 
 #![forbid(unsafe_code)]
 
+pub mod auth;
+pub mod compaction;
 pub mod config;
 pub mod encode;
 pub mod error;
@@ -52,14 +67,31 @@ pub mod parse;
 pub mod provider;
 pub mod replay;
 
+pub use auth::{
+    AzureAuthChain, AzureAuthChainConfig, AzureBrokerTarget, AzureBrokeredCredential,
+    AzureCliOutput, AzureCliRunner, AzureCredentialSource, AzureEnvSource,
+    AzureManagedIdentitySelector, DEFAULT_AZURE_CLI_PROGRAM, DEFAULT_AZURE_CLI_TIMEOUT_MS,
+    DEFAULT_AZURE_COGNITIVE_RESOURCE, DEFAULT_AZURE_COGNITIVE_SCOPE, DEFAULT_ENTRA_AUTHORITY_URL,
+    DEFAULT_ENTRA_TIMEOUT_MS, DEFAULT_IMDS_API_VERSION, DEFAULT_IMDS_ENDPOINT_URL,
+    DEFAULT_IMDS_TIMEOUT_MS, DEFAULT_TOKEN_REFRESH_SKEW_MS, ENV_AZURE_CLIENT_ID,
+    ENV_AZURE_CLIENT_SECRET, ENV_AZURE_OPENAI_API_KEY, ENV_AZURE_OPENAI_BEARER_TOKEN,
+    ENV_AZURE_OPENAI_ENTRA_TOKEN, ENV_AZURE_TENANT_ID, HARD_MAX_AZURE_CLI_TIMEOUT_MS,
+    HARD_MAX_ENTRA_TIMEOUT_MS, HARD_MAX_IMDS_TIMEOUT_MS, MAX_AZURE_SECRET_BYTES,
+    MAX_CLI_OUTPUT_BYTES, MapEnvSource, ProcessEnvSource, TokioAzureCliRunner, ZeroizingSecret,
+};
+pub use compaction::{
+    AzureCompactionItem, AzureCompactionOptions, AzureCompactionReplayPayload,
+    AzureCompactionResult, EncodedAzureCompactionRequest, encode_azure_compaction_request,
+    parse_azure_compaction_response, resolve_azure_compact_endpoint,
+};
 pub use config::{
     AZURE_OPENAI_RESPONSES_API_FAMILY, AtomicEpochProvider, AzureAuthKind,
     AzureOpenAiResponsesConfig, AzureReasoningEffort, AzureReasoningSummary, AzureServiceTier,
-    Clock, DEFAULT_COMPAT_CLASS, DEFAULT_CONTINUATION_TTL_MS, DEFAULT_ENCODING_REV,
+    CacheRetention, Clock, DEFAULT_COMPAT_CLASS, DEFAULT_CONTINUATION_TTL_MS, DEFAULT_ENCODING_REV,
     DEFAULT_TIMEOUT_MS, EpochProvider, EpochSnapshot, FixedClock, LogicalCallIdAllocator,
-    PROVIDER_ID, PROVIDER_MODULE_ID, PROVIDER_VERSION, RetryPolicy, StaticEpochProvider,
-    SystemClock, model_family, parse_azure_deployment_name_map, resolve_azure_endpoint,
-    resolve_deployment_name,
+    PROVIDER_ID, PROVIDER_MODULE_ID, PROVIDER_VERSION, RetryPolicy, ServiceTier,
+    StaticEpochProvider, SystemClock, model_family, parse_azure_deployment_name_map,
+    resolve_azure_endpoint, resolve_deployment_name,
 };
 pub use encode::{
     ContributionResolver, EncodeOptions, EncodedImageBlock, EncodedResponsesRequest,
@@ -70,11 +102,16 @@ pub use encode::{
 };
 pub use error::{AzureError, MalformedCorrelationKind};
 pub use oms_contracts::ProviderEvent as ProviderStreamEvent;
+pub use oms_provider_support::{
+    DsmlHealMode, StreamHealChunk, StreamHealConfig, StreamMarkupHealer, ThinkingLoopConfig,
+    ThinkingLoopDetection, ThinkingLoopDetector, ThinkingLoopKind,
+};
 pub use oms_sdk::Provider as ModelProvider;
 pub use parse::{
-    AzureCallCorrelation, AzureReplayPayload, AzureSseParser, ParseContext,
-    build_replay_attachments, is_sse_response, parse_responses_body, parse_responses_chunks,
-    parse_responses_stream,
+    AzureCallCorrelation, AzureReplayPayload, AzureSseParser, AzureStreamGuards, ParseContext,
+    StreamHealHook, ThinkingLoopHook, build_replay_attachments, is_sse_response,
+    parse_responses_body, parse_responses_body_with_guards, parse_responses_chunks,
+    parse_responses_chunks_with_guards, parse_responses_stream, parse_responses_stream_with_guards,
 };
 pub use provider::{AzureOpenAiResponsesProvider, is_continuation_expired_http_error};
 pub use replay::{InMemoryReplayPayloadStore, ReplayPayloadStore, SignedReasoningPayload};

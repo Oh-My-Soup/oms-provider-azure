@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+pub use oms_contracts::{CacheRetention, ServiceTier};
 use oms_contracts::{
     ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
 };
@@ -192,6 +193,18 @@ impl AzureServiceTier {
             Self::Priority => "priority",
         }
     }
+
+    /// Map a canonical [`ServiceTier`] contract hint onto the corresponding Azure Responses tier.
+    ///
+    /// Returns `None` for [`ServiceTier::Default`] so callers can fall back to the provider
+    /// configuration default.
+    pub const fn from_service_tier(tier: ServiceTier) -> Option<Self> {
+        match tier {
+            ServiceTier::Default => None,
+            ServiceTier::Fast | ServiceTier::UltraFast => Some(Self::Priority),
+            ServiceTier::Slow => Some(Self::Flex),
+        }
+    }
 }
 
 /// Configuration for [`crate::AzureOpenAiResponsesProvider`].
@@ -245,6 +258,10 @@ pub struct AzureOpenAiResponsesConfig {
     /// Optional Azure Responses `service_tier`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<AzureServiceTier>,
+    /// Default prompt-cache retention hint (`in_memory` / `24h`) when per-request
+    /// [`oms_contracts::ModelRequestOptions::cache_retention`] is [`CacheRetention::Default`].
+    #[serde(default, skip_serializing_if = "is_default_cache_retention")]
+    pub cache_retention: CacheRetention,
     /// Redirect reauthorization policy passed to [`oms_sdk::HttpCredentialBroker`].
     /// Defaults to [`RedirectPolicy::DenyAll`] (fail closed per B5).
     #[serde(default)]
@@ -282,6 +299,14 @@ const fn default_true() -> bool {
     true
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires a shared reference parameter"
+)]
+const fn is_default_cache_retention(retention: &CacheRetention) -> bool {
+    matches!(retention, CacheRetention::Default)
+}
+
 impl AzureOpenAiResponsesConfig {
     /// Create a configuration targeting an Azure `OpenAI` resource name
     /// (`https://{resource}.openai.azure.com/openai/v1/responses`) with secure defaults
@@ -309,6 +334,7 @@ impl AzureOpenAiResponsesConfig {
             reasoning_effort: None,
             reasoning_summary: None,
             service_tier: None,
+            cache_retention: CacheRetention::Default,
             redirect_policy: RedirectPolicy::DenyAll,
             timeout_ms: DEFAULT_TIMEOUT_MS,
             continuation_ttl_ms: Some(DEFAULT_CONTINUATION_TTL_MS),
@@ -344,6 +370,7 @@ impl AzureOpenAiResponsesConfig {
             reasoning_effort: None,
             reasoning_summary: None,
             service_tier: None,
+            cache_retention: CacheRetention::Default,
             redirect_policy: RedirectPolicy::DenyAll,
             timeout_ms: DEFAULT_TIMEOUT_MS,
             continuation_ttl_ms: Some(DEFAULT_CONTINUATION_TTL_MS),
@@ -410,6 +437,19 @@ impl AzureOpenAiResponsesConfig {
 
     pub fn with_service_tier(mut self, tier: AzureServiceTier) -> Self {
         self.service_tier = Some(tier);
+        self
+    }
+
+    /// Map a canonical [`ServiceTier`] onto `service_tier` (`Fast`/`UltraFast` -> `Priority`,
+    /// `Slow` -> `Flex`, `Default` -> `None`).
+    pub const fn with_contract_service_tier(mut self, tier: ServiceTier) -> Self {
+        self.service_tier = AzureServiceTier::from_service_tier(tier);
+        self
+    }
+
+    /// Configure the default [`CacheRetention`] hint sent as `prompt_cache_retention`.
+    pub const fn with_cache_retention(mut self, cache_retention: CacheRetention) -> Self {
+        self.cache_retention = cache_retention;
         self
     }
 
@@ -581,7 +621,7 @@ pub fn resolve_azure_endpoint(config: &AzureOpenAiResponsesConfig) -> Result<Url
                 "azure_base_url must not be empty when provided".to_owned(),
             ));
         }
-        validate_raw_url_path_no_traversal(trimmed)?;
+        validate_raw_url_path_no_traversal(raw_base)?;
         // The URL is not shown, because it can contain a password or a key.
         let parsed = Url::parse(trimmed)
             .map_err(|err| AzureError::InvalidConfig(format!("invalid azure_base_url: {err}")))?;
@@ -649,7 +689,7 @@ fn validate_azure_resource_name(raw: &str) -> Result<&str, AzureError> {
     Ok(trimmed)
 }
 
-fn validate_azure_api_version(raw: &str) -> Result<&str, AzureError> {
+pub(crate) fn validate_azure_api_version(raw: &str) -> Result<&str, AzureError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 64 {
         return Err(AzureError::InvalidConfig(
@@ -668,28 +708,56 @@ fn validate_azure_api_version(raw: &str) -> Result<&str, AzureError> {
     Ok(trimmed)
 }
 
-fn validate_raw_url_path_no_traversal(raw: &str) -> Result<(), AzureError> {
-    if let Some(after_scheme) = raw.split_once("://").map(|(_, rest)| rest) {
-        let path_and_more = after_scheme
-            .find('/')
-            .map_or("", |idx| after_scheme.split_at(idx).1);
-        let raw_path = path_and_more.split(['?', '#']).next().unwrap_or("");
-        let lower = raw_path.to_ascii_lowercase();
-        if raw_path.split('/').any(|seg| seg == "..")
-            || raw_path.contains('\\')
-            || lower.contains("%2e")
-            || lower.contains("%2f")
-            || lower.contains("%5c")
-        {
-            return Err(AzureError::InvalidConfig(
-                "Azure endpoint URL path must not contain traversal segments".to_owned(),
-            ));
-        }
+pub(crate) fn validate_raw_url_path_no_traversal(raw: &str) -> Result<(), AzureError> {
+    if raw.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
+        return Err(AzureError::InvalidConfig(
+            "Azure endpoint URL must not contain ASCII control characters".to_owned(),
+        ));
+    }
+    if raw.contains('\\') {
+        return Err(AzureError::InvalidConfig(
+            "Azure endpoint URL must not contain backslashes".to_owned(),
+        ));
+    }
+    let trimmed = raw.trim();
+    let after_scheme = trimmed
+        .get(..8)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        .and_then(|_| trimmed.get(8..))
+        .or_else(|| {
+            trimmed
+                .get(..7)
+                .filter(|prefix| prefix.eq_ignore_ascii_case("http://"))
+                .and_then(|_| trimmed.get(7..))
+        })
+        .ok_or_else(|| {
+            AzureError::InvalidConfig(
+                "Azure endpoint URL must start with explicit https:// or http://".to_owned(),
+            )
+        })?;
+    let before_query_or_fragment = after_scheme.split(['?', '#']).next().unwrap_or("");
+    if before_query_or_fragment.is_empty() || before_query_or_fragment.starts_with('/') {
+        return Err(AzureError::InvalidConfig(
+            "Azure endpoint URL must include a non-empty authority after scheme://".to_owned(),
+        ));
+    }
+    let raw_path = before_query_or_fragment
+        .find('/')
+        .map_or("", |idx| before_query_or_fragment.split_at(idx).1);
+    let lower = raw_path.to_ascii_lowercase();
+    if raw_path.split('/').any(|seg| seg == ".." || seg == ".")
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+    {
+        return Err(AzureError::InvalidConfig(
+            "Azure endpoint URL path must not contain traversal segments".to_owned(),
+        ));
     }
     Ok(())
 }
 
-fn validate_base_url_security(url: &Url) -> Result<(), AzureError> {
+pub(crate) fn validate_base_url_security(url: &Url) -> Result<(), AzureError> {
     match url.scheme() {
         "https" | "http" => {}
         other => {
@@ -715,7 +783,8 @@ fn validate_base_url_security(url: &Url) -> Result<(), AzureError> {
     }
     let raw_path = url.path();
     let lower_path = raw_path.to_ascii_lowercase();
-    if raw_path.split('/').any(|seg| seg == "..")
+    if raw_path.split('/').any(|seg| seg == ".." || seg == ".")
+        || raw_path.contains('\\')
         || lower_path.contains("%2e")
         || lower_path.contains("%2f")
         || lower_path.contains("%5c")

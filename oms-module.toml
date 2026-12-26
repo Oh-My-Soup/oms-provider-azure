@@ -13,13 +13,13 @@ slot = "provider"
 version_range = "^0.1.0"
 protocol_range = "^0.1.0"
 negotiated_features = [
-    "streaming_sse",
+    "azure_deployment_routing",
+    "continuation_fallback",
+    "entra_bearer_auth",
     "json_fallback",
     "parallel_tool_calls",
-    "continuation_fallback",
     "replay_attachments",
-    "azure_deployment_routing",
-    "entra_bearer_auth",
+    "streaming_sse",
 ]
 
 [[interfaces.capabilities]]

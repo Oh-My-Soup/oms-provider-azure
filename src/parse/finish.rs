@@ -15,8 +15,9 @@ use serde_json::{Value, json};
 
 use super::{
     AzureCallCorrelation, AzureReplayPayload, ParseContext,
-    output_items::{OutputItemState, OutputSlotKey, StreamAccumulator},
-    stream::send_event,
+    accumulator::{OutputItemState, OutputSlotKey, StreamAccumulator},
+    gate::send_event,
+    stream_guards::ActiveStreamGuards,
 };
 use crate::{
     config::PROVIDER_MODULE_ID,
@@ -43,8 +44,10 @@ pub(super) fn malformed_correlation(
 pub(super) async fn finalize_turn(
     mut acc: StreamAccumulator,
     ctx: &ParseContext,
+    allow_continuation: bool,
     sink: &mut EventGate<'_>,
     replay_store: Option<&dyn ReplayPayloadStore>,
+    guards: &ActiveStreamGuards,
 ) -> Result<ProviderTurnResult, AzureError> {
     let usage = acc.usage.unwrap_or_default();
     let has_usage = acc.usage.is_some();
@@ -135,9 +138,18 @@ pub(super) async fn finalize_turn(
     let mut signed_items: Vec<String> = Vec::new();
     let mut has_host_tool_calls = false;
 
-    for (_output_index, item_state) in acc.items {
+    for (output_index, item_state) in acc.items {
         match item_state {
             OutputItemState::Text { text, .. } => {
+                if let Some(healed_reasoning) = acc.healed_reasoning_for_text.remove(&output_index)
+                {
+                    if !healed_reasoning.is_empty() {
+                        assistant_content.push(ContentBlock::Reasoning {
+                            text: healed_reasoning,
+                            signature: None,
+                        });
+                    }
+                }
                 if !text.is_empty() {
                     assistant_content.push(ContentBlock::Text { text });
                 }
@@ -180,7 +192,7 @@ pub(super) async fn finalize_turn(
                 })?;
 
                 let raw_args = fc.arguments();
-                let arguments_json: Value = if raw_args.is_empty() {
+                let mut arguments_json: Value = if raw_args.is_empty() {
                     json!({})
                 } else {
                     serde_json::from_str(raw_args).map_err(|err| {
@@ -191,6 +203,7 @@ pub(super) async fn finalize_turn(
                         ))
                     })?
                 };
+                guards.sanitize_tool_arguments(&mut arguments_json);
 
                 if fc.tool_name.trim().is_empty() {
                     return Err(AzureError::MalformedResponse(format!(
@@ -250,7 +263,10 @@ pub(super) async fn finalize_turn(
         send_event(sink, ProviderEvent::ReplayAttachmentProduced(att.clone())).await?;
     }
 
-    let stored_response_id = acc.response_id.as_ref().filter(|_| !acc.is_unstored);
+    let stored_response_id = acc
+        .response_id
+        .as_ref()
+        .filter(|_| allow_continuation && !acc.is_unstored);
     let continuation = stored_response_id.map(|resp_id| Continuation {
         connection_epoch: ctx.connection_epoch,
         remote_conversation_id: None,
@@ -440,7 +456,7 @@ pub fn build_replay_attachments(
 
 /// Isolated terminal disposition for safety/policy filtering or model refusal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IsolationKind {
+pub(super) enum IsolationKind {
     ContentFilter,
     Refusal,
 }
@@ -502,7 +518,7 @@ async fn finish_isolated_refusal(
 /// Normalized terminal disposition derived once from `response.status`,
 /// `response.incomplete_details.reason`, and refusal flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ResponseEnd<'a> {
+pub(super) enum ResponseEnd<'a> {
     Complete,
     LimitReached,
     Isolated(IsolationKind),
@@ -518,7 +534,7 @@ enum NormalEnd {
     LimitReached,
 }
 
-fn classify_response_end<'a>(
+pub(super) fn classify_response_end<'a>(
     status: Option<&'a str>,
     incomplete_reason: Option<&'a str>,
     had_refusal: bool,
@@ -548,6 +564,20 @@ fn classify_response_end<'a>(
         },
         Some(other) => ResponseEnd::UnexpectedStatus(other),
     }
+}
+
+/// Returns `true` for cancelled, non-terminal, or unexpected Responses termination statuses so
+/// stream ingestion suppresses tool calls, healer flushes, and delta emission before finalization.
+pub(super) fn is_cancelled_or_unexpected_status(
+    status: Option<&str>,
+    incomplete_reason: Option<&str>,
+) -> bool {
+    matches!(
+        classify_response_end(status, incomplete_reason, false),
+        ResponseEnd::Cancelled
+            | ResponseEnd::UnexpectedStatus(_)
+            | ResponseEnd::UnexpectedReason(_)
+    )
 }
 
 const fn determine_finish_reason(

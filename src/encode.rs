@@ -22,10 +22,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use oms_contracts::{
-    BlobRef, CacheRetention, CanonicalMessage, ConnectionEpoch, ContentBlock, ContentDigest,
-    Continuation, ExecutionOwner, LogicalCallId, MessageRole, ModelRequestOptions, ProviderCallId,
-    ProviderRequestPlan, ReplayCompatibilityKey, SamplingParams, ServiceTier, ToolDescriptor,
-    ToolOutcome, ToolResultBlock,
+    CacheRetention, CanonicalMessage, ConnectionEpoch, ContentBlock, ContentDigest, ExecutionOwner,
+    LogicalCallId, MessageRole, ModelRequestOptions, ProviderCallId, ProviderRequestPlan,
+    ReplayCompatibilityKey, SamplingParams, ToolDescriptor, ToolOutcome, ToolResultBlock,
 };
 pub use oms_provider_support::{
     EncodedImageBlock, ImageDetail, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
@@ -33,22 +32,27 @@ pub use oms_provider_support::{
 };
 use oms_provider_support::{
     MissingNativeCallId, extract_host_call_order, full_history_call_ids, has_native_call_ids,
-    join_instructions, native_call_ids, order_tool_results, resolve_and_encode_image_ref,
-    resolve_request_contributions, turn_local_position,
+    join_instructions, native_call_ids, order_tool_results, resolve_request_contributions,
+    turn_local_position,
 };
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
 
-use self::input_items::{AssistantSegment, ImageSet, InputItems, serialize_body};
+pub(crate) use self::input_items::serialize_body;
+use self::{
+    images::{ImageEncodeContext, continued_images, encode_image_part},
+    input_items::{AssistantSegment, ImageSet, InputItems},
+};
 use crate::{
     config::{
         AzureOpenAiResponsesConfig, AzureServiceTier, PROVIDER_MODULE_ID, resolve_azure_endpoint,
         resolve_deployment_name,
     },
     error::{AzureError, MalformedCorrelationKind, scrub_error_label},
-    replay::{ReplayPayloadStore, load_reasoning_items},
+    replay::{ReplayPayloadStore, load_native_compaction_prefix, load_reasoning_items},
 };
 
+mod images;
 mod input_items;
 
 /// Value of `include` that asks for encrypted reasoning.
@@ -63,9 +67,12 @@ pub struct EncodeOptions<'a> {
     pub contribution_resolver: Option<&'a dyn ContributionResolver>,
     /// Forces full-history canonical fallback (used on Scenario 12 reactive 404 retry).
     pub force_full_history_fallback: bool,
-    /// Store with the encrypted reasoning items. Without it, the request neither asks for them nor
-    /// has any.
+    /// Store with replay payloads (encrypted reasoning and native compaction attachments).
     pub replay_store: Option<&'a dyn ReplayPayloadStore>,
+    /// Omit `include: ["reasoning.encrypted_content"]` and replayed encrypted reasoning items
+    /// while preserving [`oms_contracts::ReplayMode::NativeCompaction`] replay from
+    /// `replay_store`.
+    pub omit_encrypted_reasoning: bool,
     /// Optional resolver loading raw image bytes for canonical [`ContentBlock::ImageRef`] blocks.
     pub image_resolver: Option<&'a dyn ImagePayloadResolver>,
     /// Optional vision detail hint forwarded on encoded `input_image` blocks.
@@ -83,6 +90,7 @@ impl<'a> EncodeOptions<'a> {
             contribution_resolver: None,
             force_full_history_fallback: false,
             replay_store: None,
+            omit_encrypted_reasoning: false,
             image_resolver: None,
             image_detail: None,
             request_options: None,
@@ -109,6 +117,13 @@ impl<'a> EncodeOptions<'a> {
 
     pub const fn with_replay_store(mut self, store: &'a dyn ReplayPayloadStore) -> Self {
         self.replay_store = Some(store);
+        self
+    }
+
+    /// Omit `include: ["reasoning.encrypted_content"]` and replayed encrypted reasoning items
+    /// without disabling [`oms_contracts::ReplayMode::NativeCompaction`] replay.
+    pub const fn with_omit_encrypted_reasoning(mut self, omit: bool) -> Self {
+        self.omit_encrypted_reasoning = omit;
         self
     }
 
@@ -169,8 +184,11 @@ pub struct EncodedResponsesRequest {
     pub deployment_name: String,
     /// Serialized Azure `OpenAI` Responses JSON request body.
     pub body: Value,
-    /// Exact JSON text of the encrypted reasoning items in `body["input"]`, by index.
+    /// Exact JSON text of verbatim items (encrypted reasoning or native compaction) in
+    /// `body["input"]`, by index.
     pub verbatim_input: BTreeMap<usize, String>,
+    /// Whether `body["input"]` contains at least one replayed encrypted reasoning item.
+    pub(crate) has_encrypted_reasoning_input: bool,
     /// Whether incremental continuation or full canonical fallback was selected.
     pub strategy: RequestReplayStrategy,
     /// Projection digest covering ALL messages currently in `plan.messages`, used
@@ -192,9 +210,9 @@ impl EncodedResponsesRequest {
             .map_err(|error| AzureError::Json(error.to_string()))
     }
 
-    /// Whether the request asks for encrypted reasoning or contains some.
+    /// Whether the request asks for encrypted reasoning or contains replayed encrypted reasoning.
     pub(crate) fn uses_encrypted_reasoning(&self) -> bool {
-        self.body.get("include").is_some() || !self.verbatim_input.is_empty()
+        self.body.get("include").is_some() || self.has_encrypted_reasoning_input
     }
 }
 
@@ -240,7 +258,7 @@ pub fn compute_projection_digest(
     )
 }
 
-fn compute_request_digest(
+pub(super) fn compute_request_digest(
     config: &AzureOpenAiResponsesConfig,
     plan: &ProviderRequestPlan,
     covered_entries: &[u64],
@@ -269,18 +287,28 @@ fn compute_request_digest(
     )
 }
 
-fn effective_service_tier(
+pub(crate) fn effective_service_tier(
     config: &AzureOpenAiResponsesConfig,
     request_options: Option<&ModelRequestOptions>,
 ) -> Option<AzureServiceTier> {
-    match request_options.map(|opts| opts.service_tier) {
-        None | Some(ServiceTier::Default) => config.service_tier,
-        Some(ServiceTier::Fast | ServiceTier::UltraFast) => Some(AzureServiceTier::Priority),
-        Some(ServiceTier::Slow) => Some(AzureServiceTier::Flex),
+    request_options
+        .and_then(|opts| AzureServiceTier::from_service_tier(opts.service_tier))
+        .or(config.service_tier)
+}
+
+pub(crate) const fn effective_cache_retention(
+    config: &AzureOpenAiResponsesConfig,
+    request_options: Option<&ModelRequestOptions>,
+) -> CacheRetention {
+    match request_options {
+        Some(opts) if !matches!(opts.cache_retention, CacheRetention::Default) => {
+            opts.cache_retention
+        }
+        _ => config.cache_retention,
     }
 }
 
-const fn wire_cache_retention(retention: CacheRetention) -> Option<&'static str> {
+pub(crate) const fn wire_cache_retention(retention: CacheRetention) -> Option<&'static str> {
     match retention {
         CacheRetention::Default => None,
         CacheRetention::Ephemeral => Some("in_memory"),
@@ -376,7 +404,10 @@ pub fn encode_azure_responses_request_with_options(
 
     // The server has the reasoning of the turns before a continuation.
     let reasoning_items = match options.replay_store {
-        Some(store) if strategy != RequestReplayStrategy::Continuation => {
+        Some(store)
+            if strategy != RequestReplayStrategy::Continuation
+                && !options.omit_encrypted_reasoning =>
+        {
             load_reasoning_items(plan, &compat_key, store)
         }
         _ => HashMap::new(),
@@ -393,10 +424,28 @@ pub fn encode_azure_responses_request_with_options(
         input.push_user_text(text);
     }
 
-    // Only the delta in Continuation Mode, and the full history in Fallback Mode.
+    // In Full-History Mode, replace any compatible NativeCompaction prefix verbatim before
+    // encoding the remaining uncompacted suffix. In Continuation Mode, send only the delta slice.
+    let effective_delta_start = if strategy == RequestReplayStrategy::Continuation {
+        delta_start
+    } else if let Some((consumed_prefix, compaction)) = options
+        .replay_store
+        .and_then(|store| load_native_compaction_prefix(plan, &compat_key, store))
+    {
+        input
+            .push_compaction_history(&compaction.replacement_history, &compaction.verbatim_items)?;
+        consumed_prefix
+    } else {
+        0usize
+    };
+
+    // Only the delta in Continuation Mode, and the uncompacted suffix (or full history) in
+    // Fallback Mode. Thread `expected_call_order` across the `turn_local_position` split so
+    // parallel tool results after a steering user message preserve canonical call ordering even
+    // when `earlier` contains no assistant message.
     let (known, new) = plan
         .messages
-        .split_at_checked(delta_start)
+        .split_at_checked(effective_delta_start)
         .unwrap_or((&[], &plan.messages));
     let (earlier, current) = new
         .split_at_checked(turn_local_position(new))
@@ -405,10 +454,11 @@ pub fn encode_azure_responses_request_with_options(
         resolver: options.image_resolver,
         detail: options.image_detail,
     };
+    let mut expected_call_order = last_call_order(known);
     encode_message_slice(
         earlier,
         &call_id_by_logical,
-        last_call_order(known),
+        &mut expected_call_order,
         &reasoning_items,
         media_ctx,
         &mut input,
@@ -419,7 +469,7 @@ pub fn encode_azure_responses_request_with_options(
     encode_message_slice(
         current,
         &call_id_by_logical,
-        last_call_order(earlier),
+        &mut expected_call_order,
         &reasoning_items,
         media_ctx,
         &mut input,
@@ -487,7 +537,7 @@ pub fn encode_azure_responses_request_with_options(
         }
         body.insert("reasoning".to_owned(), Value::Object(reasoning));
         // Models without reasoning reject this field.
-        if options.replay_store.is_some() {
+        if options.replay_store.is_some() && !options.omit_encrypted_reasoning {
             body.insert("include".to_owned(), json!([INCLUDE_ENCRYPTED_REASONING]));
         }
     }
@@ -503,9 +553,8 @@ pub fn encode_azure_responses_request_with_options(
             Value::String(routing_key.as_str().to_owned()),
         );
     }
-    if let Some(retention) = options
-        .request_options
-        .and_then(|opts| wire_cache_retention(opts.cache_retention))
+    if let Some(retention) =
+        wire_cache_retention(effective_cache_retention(config, options.request_options))
     {
         body.insert(
             "prompt_cache_retention".to_owned(),
@@ -522,6 +571,7 @@ pub fn encode_azure_responses_request_with_options(
         deployment_name,
         body: Value::Object(body),
         verbatim_input: input.verbatim,
+        has_encrypted_reasoning_input: input.has_encrypted_reasoning,
         strategy,
         next_projection_digest,
         covered_entries,
@@ -636,74 +686,6 @@ fn evaluate_continuation(
     })
 }
 
-/// Images that the server has as data from the acknowledged messages of `continuation`.
-///
-/// Returns `None` when a request with these messages would now differ from what the server has,
-/// for example because an image is available that was sent as placeholder text.
-fn continued_images(
-    config: &AzureOpenAiResponsesConfig,
-    plan: &ProviderRequestPlan,
-    continuation: &Continuation,
-    service_tier: Option<AzureServiceTier>,
-    options: &EncodeOptions<'_>,
-) -> Option<ImageSet> {
-    let is_unchanged = |native_images: &ImageSet| {
-        let digest = compute_request_digest(
-            config,
-            plan,
-            &continuation.acknowledged_input,
-            service_tier,
-            native_images,
-            options.image_detail,
-        );
-        digest == continuation.projection_digest
-    };
-    let mut native_images = match options.image_resolver {
-        Some(_) => sent_images(plan.messages.get(..continuation.acknowledged_input.len())?),
-        None => ImageSet::new(),
-    };
-    if is_unchanged(&native_images) {
-        return Some(native_images);
-    }
-
-    // Loading all earlier images is slow, so it is only done when the server lacks one of them.
-    let media_ctx = ImageEncodeContext {
-        resolver: options.image_resolver,
-        detail: options.image_detail,
-    };
-    let image_count = native_images.len();
-    native_images.retain(|(blob_ref, media_type)| {
-        matches!(
-            encode_image_ref(blob_ref, media_type, media_ctx),
-            Ok(Some(_))
-        )
-    });
-    (native_images.len() < image_count && is_unchanged(&native_images)).then_some(native_images)
-}
-
-/// The images that a request with `messages` has, as data or as placeholder text.
-fn sent_images(messages: &[CanonicalMessage]) -> ImageSet {
-    messages
-        .iter()
-        .filter(|message| message.role != MessageRole::Assistant)
-        .flat_map(|message| &message.content)
-        .flat_map(|block| match block {
-            ContentBlock::ToolResult(ToolResultBlock {
-                outcome: ToolOutcome::Completed { output },
-                ..
-            }) => output.content_blocks.as_slice(),
-            block => std::slice::from_ref(block),
-        })
-        .filter_map(|block| match block {
-            ContentBlock::ImageRef {
-                blob_ref,
-                media_type,
-            } => Some((blob_ref.clone(), media_type.clone())),
-            _ => None,
-        })
-        .collect()
-}
-
 /// Map a canonical [`ToolDescriptor`] to an Azure `OpenAI` Responses function tool definition.
 pub fn encode_tool_descriptor(desc: &ToolDescriptor) -> Value {
     json!({
@@ -722,52 +704,6 @@ fn last_call_order(messages: &[CanonicalMessage]) -> Vec<(LogicalCallId, Option<
         .iter()
         .rfind(|message| message.role == MessageRole::Assistant)
         .map_or_default(extract_host_call_order)
-}
-
-#[derive(Clone, Copy)]
-struct ImageEncodeContext<'a> {
-    resolver: Option<&'a dyn ImagePayloadResolver>,
-    detail: Option<ImageDetail>,
-}
-
-/// Encode an image as data and note it in `native_images`, or else as placeholder text.
-fn encode_image_part(
-    blob_ref: &BlobRef,
-    media_type: &str,
-    media_ctx: ImageEncodeContext<'_>,
-    native_images: &mut ImageSet,
-) -> Result<Value, AzureError> {
-    let Some(encoded) = encode_image_ref(blob_ref, media_type, media_ctx)? else {
-        return Ok(json!({
-            "type": "input_text",
-            "text": format!("[image_ref: {media_type} {blob_ref}]"),
-        }));
-    };
-    native_images.insert((blob_ref.clone(), media_type.to_owned()));
-    Ok(encoded.to_openai_responses_input_image_block())
-}
-
-fn encode_image_ref(
-    blob_ref: &BlobRef,
-    media_type: &str,
-    media_ctx: ImageEncodeContext<'_>,
-) -> Result<Option<EncodedImageBlock>, AzureError> {
-    let Some(resolver) = media_ctx.resolver else {
-        return Ok(None);
-    };
-    match resolve_and_encode_image_ref(blob_ref, media_type, resolver, media_ctx.detail) {
-        Ok(encoded) => Ok(Some(encoded)),
-        Err(ImageEncodeError::DigestMismatch(mismatch)) => Err(AzureError::ImageEncode(
-            ImageEncodeError::DigestMismatch(mismatch),
-        )),
-        Err(
-            ImageEncodeError::MissingPayload { .. }
-            | ImageEncodeError::EmptyPayload { .. }
-            | ImageEncodeError::PayloadTooLarge { .. }
-            | ImageEncodeError::UnsupportedMediaType { .. }
-            | ImageEncodeError::NotContentAddressed { .. },
-        ) => Ok(None),
-    }
 }
 
 fn encode_tool_result_output(
@@ -832,7 +768,7 @@ fn encode_tool_result_output(
 fn encode_message_slice(
     messages: &[CanonicalMessage],
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
-    mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>)>,
+    expected_call_order: &mut Vec<(LogicalCallId, Option<ProviderCallId>)>,
     reasoning_items: &HashMap<String, String>,
     media_ctx: ImageEncodeContext<'_>,
     input: &mut InputItems,
@@ -907,7 +843,7 @@ fn encode_message_slice(
                     emit_ordered_tool_results(
                         &inline_tool_results,
                         call_id_by_logical,
-                        &expected_call_order,
+                        expected_call_order,
                         media_ctx,
                         input,
                     )?;
@@ -916,7 +852,7 @@ fn encode_message_slice(
             }
 
             MessageRole::Assistant => {
-                expected_call_order = extract_host_call_order(msg);
+                *expected_call_order = extract_host_call_order(msg);
                 let mut segment = AssistantSegment::default();
 
                 for block in &msg.content {
@@ -978,7 +914,7 @@ fn encode_message_slice(
                 emit_ordered_tool_results(
                     &grouped_results,
                     call_id_by_logical,
-                    &expected_call_order,
+                    expected_call_order,
                     media_ctx,
                     input,
                 )?;

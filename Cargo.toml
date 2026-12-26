@@ -8,23 +8,25 @@ repository = "https://github.com/Oh-My-Soup/oms-provider-azure"
 description = "Azure OpenAI Responses API provider for OMS"
 
 [dependencies]
+async-trait = "0.1"
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
 oms-provider-support = { path = "../oms-contracts/crates/oms-provider-support" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
-async-trait = "0.1"
+oms-security-runtime = { path = "../oms-engine/crates/oms-security-runtime" }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 thiserror = "2"
-tokio = { version = "1", features = ["sync", "time"] }
+tokio = { version = "1", features = ["io-util", "process", "sync", "time"] }
 url = "2"
+zeroize = "1"
 
 [dev-dependencies]
-oms-security-runtime = { path = "../oms-engine/crates/oms-security-runtime" }
 tokio = { version = "1", features = [
     "io-util",
     "macros",
     "net",
+    "process",
     "rt",
     "rt-multi-thread",
     "sync",

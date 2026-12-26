@@ -1,378 +1,61 @@
-//! Output items of a response: the state collected from stream events and from the complete
-//! response object.
+//! Output item ingestion for Azure `OpenAI` Responses stream events and complete response
+//! objects, including pre-emission refusal/content-filter/cancellation isolation.
 
-use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
+use std::collections::{HashSet, btree_map::Entry};
 
 use oms_contracts::{ProviderCallId, ProviderEvent, ProviderItemId, TokenUsage};
 use oms_provider_support::retry::EventGate;
 use serde_json::Value;
 
-pub(super) use super::slot::{
-    OutputItemKind, OutputItemState, OutputItemTarget, OutputSlotKey, PendingFunctionCall,
-    StreamedTextKind, item_kind, parse_call_item_id, parse_item_id_for_kind,
-    parse_non_call_item_id,
-};
 use super::{
     ParseContext,
-    finish::malformed_correlation,
-    stream::{ensure_acknowledged, send_event},
+    accumulator::{
+        OutputItemKind, OutputItemState, OutputItemTarget, OutputSlotKey, PendingFunctionCall,
+        StreamAccumulator, item_kind, parse_item_id_for_kind,
+    },
+    finish::{IsolationKind, ResponseEnd, classify_response_end, malformed_correlation},
+    gate::{ensure_acknowledged, send_event},
+    stream_guards::ActiveStreamGuards,
 };
 use crate::{
     config::LogicalCallIdAllocator,
     error::{AzureError, ERROR_FORMAT, MalformedCorrelationKind},
-    replay::{encrypted_content, response_output_items},
+    replay::response_output_items,
 };
 
-#[derive(Debug, Default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent stream progress flags, not states of one machine"
-)]
-pub(super) struct StreamAccumulator {
-    pub(super) acknowledged: bool,
-    pub(super) response_id: Option<String>,
-    pub(super) status: Option<String>,
-    pub(super) incomplete_reason: Option<String>,
-    pub(super) usage: Option<TokenUsage>,
-    pub(super) items: BTreeMap<OutputSlotKey, OutputItemState>,
-    pub(super) item_id_to_index: HashMap<ProviderItemId, OutputSlotKey>,
-    pub(super) refusal_buf: String,
-    pub(super) had_refusal: bool,
-    pub(super) refusal_emitted: bool,
-    pub(super) seen_any_event: bool,
-    /// The stream ended with `[DONE]`, without an event that has the complete response.
-    pub(super) lacks_final_response: bool,
-    /// The server did not store the response, so no request can continue it.
-    pub(super) is_unstored: bool,
+/// Refusal content extracted from a `message` item containing at least one `{"type": "refusal"}`
+/// part.
+pub(super) struct MessageRefusal {
+    /// First non-empty refusal message text, if supplied by the server.
+    pub(super) text: Option<String>,
 }
 
-impl StreamAccumulator {
-    pub(super) fn next_free_key(&self) -> Result<OutputSlotKey, AzureError> {
-        self.items
-            .keys()
-            .next_back()
-            .map_or(Ok(OutputSlotKey::primary(0)), |last| {
-                last.output_index
-                    .checked_add(1)
-                    .map(OutputSlotKey::primary)
-                    .ok_or_else(|| {
-                        AzureError::MalformedResponse(format!(
-                            "no item index is left after {}",
-                            last.output_index
-                        ))
-                    })
-            })
+/// Inspect a `message` item for any `{"type": "refusal"}` content parts.
+///
+/// Returns `None` when the item contains no refusal parts, or `Some(MessageRefusal)` when at
+/// least one refusal part is present.
+pub(super) fn extract_message_refusal(item: &Value) -> Option<MessageRefusal> {
+    if item.get("type").and_then(Value::as_str) != Some("message") {
+        return None;
     }
-
-    fn slot_range(output_index: usize) -> std::ops::RangeInclusive<OutputSlotKey> {
-        OutputSlotKey::primary(output_index)..=OutputSlotKey {
-            output_index,
-            collision_slot: usize::MAX,
-        }
-    }
-
-    fn matching_slot_at(
-        &self,
-        output_index: usize,
-        kind: OutputItemKind<'_>,
-        item_id: Option<&ProviderItemId>,
-        call_id: Option<&str>,
-    ) -> Option<OutputSlotKey> {
-        if kind == OutputItemKind::FunctionCall {
-            let incoming_cid = call_id.map(str::trim).filter(|text| !text.is_empty());
-            if let Some(cid) = incoming_cid {
-                if let Some(key) = self
-                    .items
-                    .range(Self::slot_range(output_index))
-                    .rev()
-                    .find_map(|(&key, state)| match state {
-                        OutputItemState::FunctionCall(fc)
-                            if fc.raw_call_id.as_deref().map(str::trim) == Some(cid) =>
-                        {
-                            Some(key)
-                        }
-                        _ => None,
-                    })
-                {
-                    return Some(key);
-                }
-            }
-            return self
-                .items
-                .range(Self::slot_range(output_index))
-                .rev()
-                .find_map(|(&key, state)| {
-                    let OutputItemState::FunctionCall(fc) = state else {
-                        return None;
-                    };
-                    let existing_cid = fc
-                        .raw_call_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|text| !text.is_empty());
-                    let distinct_call = item_id.is_some_and(|inc_id| {
-                        fc.provider_item_id
-                            .as_ref()
-                            .is_some_and(|ex_id| ex_id != inc_id)
-                    }) && incoming_cid.is_some_and(|inc_cid| {
-                        existing_cid.is_some_and(|ex_cid| ex_cid != inc_cid)
-                    });
-                    (!distinct_call).then_some(key)
-                });
-        }
-        self.items
-            .range(Self::slot_range(output_index))
-            .rev()
-            .find_map(|(&key, state)| state.matches_kind(kind).then_some(key))
-    }
-
-    fn next_collision_key(&self, output_index: usize) -> Result<OutputSlotKey, AzureError> {
-        match self.items.range(Self::slot_range(output_index)).next_back() {
-            None => Ok(OutputSlotKey::primary(output_index)),
-            Some((last, _)) => last
-                .collision_slot
-                .checked_add(1)
-                .map(|collision_slot| OutputSlotKey {
-                    output_index,
-                    collision_slot,
-                })
-                .ok_or_else(|| {
-                    AzureError::MalformedResponse(format!(
-                        "no collision slot is left at output_index {output_index}"
-                    ))
-                }),
-        }
-    }
-
-    fn last_open_key(
-        &self,
-        kind: StreamedTextKind,
-        require_without_id: bool,
-    ) -> Option<OutputSlotKey> {
-        self.items.iter().rev().find_map(|(&key, state)| {
-            let (matches, has_id, closed) = match state {
-                OutputItemState::Text { has_id, closed, .. } => {
-                    (kind == StreamedTextKind::Text, *has_id, *closed)
-                }
-                OutputItemState::Reasoning { has_id, closed, .. } => {
-                    (kind == StreamedTextKind::Reasoning, *has_id, *closed)
-                }
-                OutputItemState::FunctionCall(_) | OutputItemState::ProviderCall { .. } => {
-                    return None;
-                }
-            };
-            (matches && !closed && (!require_without_id || !has_id)).then_some(key)
-        })
-    }
-
-    /// Resolve the deterministic [`OutputSlotKey`] for any streamed event or ingested item.
-    ///
-    /// Lookup order:
-    /// 1. Known `item_id` in `item_id_to_index` (when the existing slot matches `kind`), checked
-    ///    before using an explicit `output_index` so deltas that omitted `output_index` merge
-    ///    with a later `output_item.done` carrying one.
-    /// 2. Explicit `output_index`: reuse a matching slot at `(output_index, *)` if present
-    ///    (for `FunctionCall`, allocating a new collision slot when both `item_id` and `call_id`
-    ///    differ from existing calls at that index), otherwise allocate `(output_index, 0)` when
-    ///    free or the next collision slot `(output_index, n)` so colliding items never steal a
-    ///    subsequent server `output_index`.
-    /// 3. Missing `output_index`: for text/reasoning items, reuse the latest open item of the
-    ///    same kind (requiring no ID when an unknown `item_id` is supplied, or any open item
-    ///    when `item_id` is absent); otherwise allocate the next free primary index.
-    pub(super) fn resolve_item_key(
-        &self,
-        kind: OutputItemKind<'_>,
-        output_index: Option<usize>,
-        item_id: Option<&ProviderItemId>,
-        call_id: Option<&str>,
-    ) -> Result<OutputSlotKey, AzureError> {
-        if let Some(id) = item_id {
-            if let Some(&key) = self.item_id_to_index.get(id) {
-                if self
-                    .items
-                    .get(&key)
-                    .is_none_or(|state| state.matches_kind(kind))
-                {
-                    return Ok(key);
-                }
-            }
-        }
-
-        if let Some(idx) = output_index {
-            if let Some(key) = self.matching_slot_at(idx, kind, item_id, call_id) {
-                return Ok(key);
-            }
-            return self.next_collision_key(idx);
-        }
-
-        if let Some(text_kind) = kind.streamed_text_kind() {
-            if let Some(key) = self.last_open_key(text_kind, item_id.is_some()) {
-                return Ok(key);
-            }
-        }
-
-        self.next_free_key()
-    }
-
-    fn record_item_id(&mut self, item_id: Option<&ProviderItemId>, key: OutputSlotKey) {
-        if let Some(id) = item_id {
-            self.item_id_to_index.insert(id.clone(), key);
-            if let Some(
-                OutputItemState::Text { has_id, .. } | OutputItemState::Reasoning { has_id, .. },
-            ) = self.items.get_mut(&key)
-            {
-                *has_id = true;
+    let content_arr = item.get("content").and_then(Value::as_array)?;
+    let mut found = false;
+    let mut text: Option<String> = None;
+    for part in content_arr {
+        if part.get("type").and_then(Value::as_str) == Some("refusal") {
+            found = true;
+            if text.is_none() {
+                text = part
+                    .get("refusal")
+                    .or_else(|| part.get("text"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|val| !val.is_empty())
+                    .map(ToOwned::to_owned);
             }
         }
     }
-
-    fn streamed_text_mut(
-        &mut self,
-        kind: StreamedTextKind,
-        output_index: Option<usize>,
-        item_id: Option<&ProviderItemId>,
-    ) -> Result<&mut String, AzureError> {
-        let key = self.resolve_item_key(kind.into_item_kind(), output_index, item_id, None)?;
-        self.items.entry(key).or_insert_with(|| match kind {
-            StreamedTextKind::Text => OutputItemState::Text {
-                text: String::new(),
-                has_id: item_id.is_some(),
-                closed: false,
-            },
-            StreamedTextKind::Reasoning => OutputItemState::Reasoning {
-                text: String::new(),
-                signature: None,
-                signed_item: None,
-                has_id: item_id.is_some(),
-                closed: false,
-            },
-        });
-        self.record_item_id(item_id, key);
-        match self.items.get_mut(&key) {
-            Some(OutputItemState::Text { text, .. }) if kind == StreamedTextKind::Text => Ok(text),
-            Some(OutputItemState::Reasoning { text, .. })
-                if kind == StreamedTextKind::Reasoning =>
-            {
-                Ok(text)
-            }
-            _ => Err(AzureError::MalformedResponse(format!(
-                "output item {key} changed kind unexpectedly during streamed update"
-            ))),
-        }
-    }
-
-    fn record_id_on_existing_stream_item(
-        &mut self,
-        kind: StreamedTextKind,
-        output_index: Option<usize>,
-        item_id: Option<&ProviderItemId>,
-    ) {
-        let Some(id) = item_id else {
-            return;
-        };
-        let item_kind = kind.into_item_kind();
-        if let Some(&key) = self.item_id_to_index.get(id) {
-            if self
-                .items
-                .get(&key)
-                .is_some_and(|state| state.matches_kind(item_kind))
-            {
-                self.record_item_id(Some(id), key);
-                return;
-            }
-        }
-        if let Some(key) =
-            output_index.and_then(|idx| self.matching_slot_at(idx, item_kind, Some(id), None))
-        {
-            self.record_item_id(Some(id), key);
-        }
-    }
-
-    /// Append streamed text or reasoning to the matching item, creating one when needed.
-    pub(super) fn push_streamed_delta(
-        &mut self,
-        kind: StreamedTextKind,
-        output_index: Option<usize>,
-        item_id: Option<&ProviderItemId>,
-        delta: &str,
-    ) -> Result<(), AzureError> {
-        if delta.is_empty() && output_index.is_none() && item_id.is_none() {
-            return Ok(());
-        }
-        self.streamed_text_mut(kind, output_index, item_id)?
-            .push_str(delta);
-        Ok(())
-    }
-
-    /// Fill in final text or reasoning when streamed deltas were absent or empty.
-    pub(super) fn finish_streamed_text(
-        &mut self,
-        kind: StreamedTextKind,
-        output_index: Option<usize>,
-        item_id: Option<&ProviderItemId>,
-        full_text: &str,
-    ) -> Result<(), AzureError> {
-        if full_text.is_empty() {
-            self.record_id_on_existing_stream_item(kind, output_index, item_id);
-            return Ok(());
-        }
-        let text = self.streamed_text_mut(kind, output_index, item_id)?;
-        if text.is_empty() {
-            full_text.clone_into(text);
-        }
-        Ok(())
-    }
-
-    /// The call that an argument event names, together with its resolved [`OutputSlotKey`].
-    /// Its arguments can arrive before the event that announces it, so an unknown call is created
-    /// here.
-    pub(super) fn pending_call(
-        &mut self,
-        output_index: Option<usize>,
-        item_id: Option<&ProviderItemId>,
-        id_alloc: &LogicalCallIdAllocator,
-    ) -> Result<(OutputSlotKey, &mut PendingFunctionCall), AzureError> {
-        let key =
-            self.resolve_item_key(OutputItemKind::FunctionCall, output_index, item_id, None)?;
-        if let Entry::Vacant(vac) = self.items.entry(key) {
-            let logical_call_id = id_alloc.allocate()?;
-            vac.insert(OutputItemState::FunctionCall(PendingFunctionCall {
-                logical_call_id,
-                raw_call_id: None,
-                provider_item_id: item_id.cloned(),
-                tool_name: String::new(),
-                arguments_buf: String::new(),
-                final_arguments: None,
-            }));
-        }
-        self.record_item_id(item_id, key);
-        let Some(OutputItemState::FunctionCall(call)) = self.items.get_mut(&key) else {
-            return Err(AzureError::MalformedResponse(format!(
-                "function call arguments arrived for output item {key}, which is not a function call"
-            )));
-        };
-        if call.provider_item_id.is_none() {
-            call.provider_item_id = item_id.cloned();
-        }
-        Ok((key, call))
-    }
-
-    /// Keep the exact text of a complete reasoning item with encrypted content.
-    ///
-    /// Its content replaces the one from an earlier event, which can be incomplete.
-    pub(super) fn keep_signed_item(&mut self, key: OutputSlotKey, item_json: &str) {
-        if let Some(OutputItemState::Reasoning {
-            signature,
-            signed_item,
-            ..
-        }) = self.items.get_mut(&key)
-        {
-            if let Some(content) = encrypted_content(item_json) {
-                *signature = Some(content);
-                *signed_item = Some(item_json.to_owned());
-            }
-        }
-    }
+    found.then_some(MessageRefusal { text })
 }
 
 /// Read a field that says how the response ended. Some servers leave it out, so a missing, null or
@@ -398,16 +81,60 @@ fn read_incomplete_reason(response: &Value) -> Result<Option<&str>, AzureError> 
     }
 }
 
-/// Read a complete response. `json` is its text, or the text of the stream frame that has it.
+/// Returns `true` when a terminal `response` object indicates failure, refusal, content-filter
+/// isolation, or cancellation/unexpected status — meaning held-back stream healer buffers must be
+/// discarded rather than flushed before ingesting the terminal frame.
+pub(super) fn response_is_terminal_isolated_or_failed(response: &Value) -> bool {
+    let Ok(status) = read_end_field(response, "status") else {
+        return true;
+    };
+    let Ok(incomplete_reason) = read_incomplete_reason(response) else {
+        return true;
+    };
+
+    if matches!(
+        classify_response_end(status, incomplete_reason, false),
+        ResponseEnd::Isolated(IsolationKind::ContentFilter)
+            | ResponseEnd::Cancelled
+            | ResponseEnd::UnexpectedStatus(_)
+            | ResponseEnd::UnexpectedReason(_)
+    ) {
+        return true;
+    }
+
+    response
+        .get("output")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| extract_message_refusal(item).is_some())
+        })
+}
+
+/// Inputs for reading a complete response JSON object (either non-streaming body or terminal SSE frame).
+pub(super) struct ResponseObjectInput<'a> {
+    pub(super) response: &'a Value,
+    pub(super) json: &'a str,
+    pub(super) emit_text_deltas: bool,
+    pub(super) forced_status: Option<&'a str>,
+}
+
+/// Read a complete response. `input.json` is its text, or the text of the stream frame that has it.
 pub(super) async fn ingest_response_object(
     acc: &mut StreamAccumulator,
-    response: &Value,
-    json: &str,
+    input: ResponseObjectInput<'_>,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
     sink: &mut EventGate<'_>,
-    emit_text_deltas: bool,
+    guards: &mut ActiveStreamGuards,
 ) -> Result<(), AzureError> {
+    let ResponseObjectInput {
+        response,
+        json,
+        emit_text_deltas,
+        forced_status,
+    } = input;
     if let Some(id) = response
         .get("id")
         .and_then(Value::as_str)
@@ -425,6 +152,13 @@ pub(super) async fn ingest_response_object(
             return Err(AzureError::ProviderResponseFailed { code, message });
         }
     }
+    if let Some(forced) = forced_status {
+        if forced == "cancelled" {
+            acc.status = Some("cancelled".to_owned());
+        } else {
+            acc.status.get_or_insert_with(|| forced.to_owned());
+        }
+    }
 
     if let Some(reason) = read_incomplete_reason(response)? {
         acc.incomplete_reason = Some(reason.to_owned());
@@ -433,12 +167,60 @@ pub(super) async fn ingest_response_object(
     if let Some(usage) = response.get("usage").and_then(parse_token_usage) {
         acc.usage = Some(usage);
     }
-    acc.is_unstored = response.get("store").and_then(Value::as_bool) == Some(false);
+    if response.get("store").and_then(Value::as_bool) == Some(false) {
+        acc.is_unstored = true;
+    }
 
-    if let Some(output_arr) = response.get("output").and_then(Value::as_array) {
-        let item_texts = if output_arr
-            .iter()
-            .any(|item| item_kind(item) == Some(OutputItemKind::Reasoning))
+    let output_arr = response.get("output").and_then(Value::as_array);
+
+    // Pre-scan all output items for refusal parts BEFORE emitting any `TextDelta` /
+    // `ReasoningDelta` or running `ThinkingLoopDetector`.
+    if let Some(items) = output_arr {
+        for item in items {
+            if let Some(refusal) = extract_message_refusal(item) {
+                acc.record_refusal_text(refusal.text.as_deref());
+                guards.discard_active_healer();
+                if !acc.refusal_emitted {
+                    let refusal_msg = refusal
+                        .text
+                        .or_else(|| {
+                            (!acc.refusal_buf.trim().is_empty())
+                                .then(|| std::mem::take(&mut acc.refusal_buf))
+                        })
+                        .unwrap_or_else(|| "model refused request".to_owned());
+                    acc.refusal_emitted = true;
+                    let provider_code =
+                        acc.is_content_filter().then(|| "content_filter".to_owned());
+                    send_event(
+                        sink,
+                        ProviderEvent::RefusalDiagnostic {
+                            message: refusal_msg,
+                            provider_code,
+                        },
+                    )
+                    .await?;
+                }
+            }
+        }
+    }
+
+    // Refused and content-filtered turns must never emit `TextDelta`/`ReasoningDelta`, trip
+    // `ThinkingLoopDetected`, or retain tool calls or assistant content.
+    if acc.is_refused_or_filtered() {
+        guards.discard_active_healer();
+        return Ok(());
+    }
+
+    let is_aborted = acc.is_aborted();
+    if is_aborted {
+        guards.discard_active_healer();
+    }
+
+    if let Some(output_arr) = output_arr {
+        let item_texts = if !is_aborted
+            && output_arr
+                .iter()
+                .any(|item| item_kind(item) == Some(OutputItemKind::Reasoning))
         {
             response_output_items(json)
         } else {
@@ -449,8 +231,13 @@ pub(super) async fn ingest_response_object(
             Vec::with_capacity(output_arr.len());
         for item in output_arr {
             if let Some(kind) = item_kind(item) {
-                let item_id = parse_item_id_for_kind(item.get("id").and_then(Value::as_str), kind)?;
-                parsed_items.push(Some((kind, item_id)));
+                if is_aborted && !matches!(kind, OutputItemKind::Text | OutputItemKind::Reasoning) {
+                    parsed_items.push(None);
+                } else {
+                    let item_id =
+                        parse_item_id_for_kind(item.get("id").and_then(Value::as_str), kind)?;
+                    parsed_items.push(Some((kind, item_id)));
+                }
             } else {
                 // Unsupported item types are skipped without validating their wire ID.
                 parsed_items.push(None);
@@ -475,33 +262,6 @@ pub(super) async fn ingest_response_object(
             let Some((kind, item_id_opt)) = parsed else {
                 continue;
             };
-
-            if *kind == OutputItemKind::Text {
-                if let Some(content_arr) = item.get("content").and_then(Value::as_array) {
-                    for part in content_arr {
-                        if part.get("type").and_then(Value::as_str) == Some("refusal") {
-                            let refusal_msg = part
-                                .get("refusal")
-                                .or_else(|| part.get("text"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("model refused request")
-                                .to_owned();
-                            acc.had_refusal = true;
-                            if !acc.refusal_emitted {
-                                acc.refusal_emitted = true;
-                                send_event(
-                                    sink,
-                                    ProviderEvent::RefusalDiagnostic {
-                                        message: refusal_msg,
-                                        provider_code: None,
-                                    },
-                                )
-                                .await?;
-                            }
-                        }
-                    }
-                }
-            }
 
             // Invalid call_ids remain in `raw_call_id` and are rejected with scrubbed B4
             // diagnostics during `validate_host_call_batch`.
@@ -541,26 +301,50 @@ pub(super) async fn ingest_response_object(
             };
 
             let existed_before = acc.items.contains_key(&target_key);
-            ingest_output_item(
-                acc,
-                OutputItemTarget {
-                    slot_key: target_key,
-                    event_output_index: Some(idx),
-                    kind: *kind,
-                    item_id: item_id_opt.as_ref(),
-                    is_final: true,
-                },
-                item,
-                id_alloc,
-            )?;
-            claimed_keys.insert(target_key);
+            let target = OutputItemTarget {
+                slot_key: target_key,
+                event_output_index: Some(idx),
+                kind: *kind,
+                item_id: item_id_opt.as_ref(),
+                is_final: true,
+            };
 
-            let signed_json = item_texts
-                .get(idx)
-                .filter(|_| *kind == OutputItemKind::Reasoning);
-            if let Some(item_json) = signed_json {
-                acc.keep_signed_item(target_key, item_json);
+            if is_aborted {
+                // Aborted/cancelled responses must not emit `TextDelta`/`ReasoningDelta` or run
+                // `ThinkingLoopDetector`/`StreamMarkupHealer`, while preserving any partial text
+                // already collected.
+                ingest_output_item(acc, target, item, id_alloc)?;
+                claimed_keys.insert(target_key);
+                continue;
             }
+
+            if *kind == OutputItemKind::Text
+                && guards.has_healer()
+                && guards.was_text_item_healed(target_key)
+            {
+                guards
+                    .flush_healed_item_into_sink(acc, target_key, item_id_opt.as_ref(), sink)
+                    .await?;
+                acc.close_healed_text_item(target_key, item_id_opt.as_ref());
+            } else {
+                ingest_output_item(acc, target, item, id_alloc)?;
+                let signed_json = item_texts
+                    .get(idx)
+                    .filter(|_| *kind == OutputItemKind::Reasoning);
+                if let Some(item_json) = signed_json {
+                    acc.keep_signed_item(target_key, item_json);
+                }
+                guards
+                    .finalize_ingested_item(
+                        acc,
+                        *kind,
+                        target_key,
+                        emit_text_deltas && !existed_before,
+                        sink,
+                    )
+                    .await?;
+            }
+            claimed_keys.insert(target_key);
 
             match acc.items.get(&target_key) {
                 Some(OutputItemState::Text { text, .. })
@@ -693,6 +477,10 @@ pub(super) fn ingest_output_item(
         }
 
         OutputItemKind::Text => {
+            if let Some(refusal) = extract_message_refusal(item) {
+                acc.record_refusal_text(refusal.text.as_deref());
+                return Ok(());
+            }
             let mut extracted_text = String::new();
             if let Some(content_arr) = item.get("content").and_then(Value::as_array) {
                 for part in content_arr {
@@ -819,7 +607,7 @@ fn match_streamed_item(
     })
 }
 
-fn parse_token_usage(val: &Value) -> Option<TokenUsage> {
+pub(super) fn parse_token_usage(val: &Value) -> Option<TokenUsage> {
     if !val.is_object() {
         return None;
     }
