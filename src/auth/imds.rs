@@ -19,6 +19,7 @@ use super::{
         MAX_AUTH_RESPONSE_BYTES, ZeroizingSecret, is_loopback_host, parse_token_expiry_unix_ms,
         scrub_auth_text, validate_identifier, zeroize_json_string_field,
     },
+    target::{TargetPolicy, resolve_pinned_addrs},
 };
 use crate::{
     config::{
@@ -176,6 +177,8 @@ pub(super) async fn fetch_imds_token(
         }
     }
 
+    let pinned_addrs = resolve_pinned_addrs(&url, TargetPolicy::PublicLoopbackOrAzureImds).await?;
+
     let mut headers = BTreeMap::new();
     headers.insert("metadata".to_owned(), "true".to_owned());
     headers.insert("accept".to_owned(), "application/json".to_owned());
@@ -197,7 +200,7 @@ pub(super) async fn fetch_imds_token(
         capability_epoch: epochs.capability_epoch,
     };
 
-    let response = match broker.execute_http(request).await {
+    let response = match broker.execute_http_pinned(request, &pinned_addrs).await {
         Ok(resp) => resp,
         Err(SdkError::CapabilityDenied(reason)) => {
             // Policy/redirect denials always fail closed and are never masked by fallback.
