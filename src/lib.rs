@@ -32,13 +32,13 @@
 //!   transient HTTP statuses (`408`/`424`/`429`/`500`/`502`/`503`/`504`/`529`), honors
 //!   `Retry-After` / `retry-after-ms`, and retries benign empty completions strictly before
 //!   any observable assistant delta is emitted downstream.
-//! - **Multimodal `ImageRef` Native Wire Encoding**: Validates image MIME allowlist, size
-//!   caps, and `blob:sha256:` digests fail-closed via [`ImagePayloadResolver`] and emits native
-//!   Azure `OpenAI` Responses `input_image` data-URI blocks.
-//! - **`ModelRequestOptions`**: Implements [`oms_sdk::Provider::stream_turn_with_options`]
-//!   mapping `ServiceTier`, `CacheRetention`, and supported `SamplingParams` (`temperature`,
-//!   `top_p`, `max_output_tokens`; omitting unsupported Responses top-level `top_k` and
-//!   `stop`) onto wire requests while keeping `stream_turn` backwards-compatible.
+//! - **Multimodal `ImageRef` Native Wire Encoding**: Applies an aggregate newest-first request
+//!   byte budget and emits native Azure `OpenAI` Responses `input_image` data-URI blocks.
+//!   Missing, unsupported-MIME, and oversized images degrade to text placeholders; only a
+//!   `blob:sha256:` content-digest mismatch fails closed.
+//! - **`ModelRequestOptions`**: Implements [`oms_sdk::Provider::stream_turn_with_options`],
+//!   mapping supported sampling controls and rejecting unsupported `top_k` / `stop_sequences`
+//!   explicitly as [`oms_sdk::SdkError::InvalidArgument`].
 //! - **Native Azure Entra ID Auth Chain**: 4-tier [`AzureAuthChain`]
 //!   (`AZURE_OPENAI_API_KEY` / `AZURE_OPENAI_BEARER_TOKEN` -> Service Principal
 //!   client-credentials via `login.microsoftonline.com` with `RedirectPolicy::DenyAll` ->
@@ -88,14 +88,14 @@ pub use config::{
     AZURE_OPENAI_RESPONSES_API_FAMILY, AtomicEpochProvider, AzureAuthKind,
     AzureOpenAiResponsesConfig, AzureReasoningEffort, AzureReasoningSummary, AzureServiceTier,
     CacheRetention, Clock, DEFAULT_COMPAT_CLASS, DEFAULT_CONTINUATION_TTL_MS, DEFAULT_ENCODING_REV,
-    DEFAULT_TIMEOUT_MS, EpochProvider, EpochSnapshot, FixedClock, LogicalCallIdAllocator,
-    PROVIDER_ID, PROVIDER_MODULE_ID, PROVIDER_VERSION, RetryPolicy, ServiceTier,
-    StaticEpochProvider, SystemClock, model_family, parse_azure_deployment_name_map,
-    resolve_azure_endpoint, resolve_deployment_name,
+    DEFAULT_MAX_REQUEST_IMAGE_BYTES, DEFAULT_TIMEOUT_MS, EpochProvider, EpochSnapshot, FixedClock,
+    ImageDetail, LogicalCallIdAllocator, PROVIDER_ID, PROVIDER_MODULE_ID, PROVIDER_VERSION,
+    RetryPolicy, ServiceTier, StaticEpochProvider, SystemClock, model_family,
+    parse_azure_deployment_name_map, resolve_azure_endpoint, resolve_deployment_name,
 };
 pub use encode::{
     ContributionResolver, EncodeOptions, EncodedImageBlock, EncodedResponsesRequest,
-    FallbackReason, ImageDetail, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
+    FallbackReason, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
     InMemoryContributionResolver, InMemoryImagePayloadResolver, RequestReplayStrategy,
     compute_projection_digest, effective_model, encode_azure_responses_request,
     encode_azure_responses_request_with_options, encode_tool_descriptor, encode_tool_outcome,

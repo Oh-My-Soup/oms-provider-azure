@@ -1,41 +1,11 @@
-//! Event-gate forwarding helpers and receiver-closure racing for streamed Azure `OpenAI`
-//! Responses turns (`R9`, `R13`, `CS-85`).
-
-use std::{
-    future::{Future, poll_fn},
-    pin::pin,
-    task::Poll,
-};
+//! Event-gate forwarding helpers for streamed Azure `OpenAI` Responses turns (`R9`, `R13`,
+//! `CS-85`).
 
 use oms_contracts::ProviderEvent;
 use oms_provider_support::retry::EventGate;
-use tokio::sync::mpsc;
 
 use super::{ParseContext, accumulator::StreamAccumulator};
 use crate::error::AzureError;
-
-/// Race `future` against downstream [`ProviderEvent`] receiver closure, aborting immediately
-/// with [`AzureError::StreamReceiverClosed`] if the caller drops the receiver.
-pub(crate) async fn race_receiver_closed<T>(
-    future: impl Future<Output = T>,
-    event_tx: &mpsc::Sender<ProviderEvent>,
-) -> Result<T, AzureError> {
-    if event_tx.is_closed() {
-        return Err(AzureError::StreamReceiverClosed);
-    }
-    let mut pinned_future = pin!(future);
-    let mut closed_future = pin!(event_tx.closed());
-    poll_fn(|context| {
-        if closed_future.as_mut().poll(context).is_ready() {
-            return Poll::Ready(Err(AzureError::StreamReceiverClosed));
-        }
-        if let Poll::Ready(output) = pinned_future.as_mut().poll(context) {
-            return Poll::Ready(Ok(output));
-        }
-        Poll::Pending
-    })
-    .await
-}
 
 pub(super) async fn ensure_acknowledged(
     acc: &mut StreamAccumulator,
@@ -66,6 +36,7 @@ pub(super) async fn send_event(
 #[cfg(test)]
 mod tests {
     use oms_contracts::{ProviderFinishReason, ProviderTurnResult, TokenUsage};
+    use tokio::sync::mpsc;
 
     use super::*;
 

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, btree_map::Entry};
 
-use oms_contracts::{ProviderItemId, TokenUsage};
+use oms_contracts::{ProviderCallId, ProviderItemId, TokenUsage};
 
 use super::finish::is_cancelled_or_unexpected_status;
 pub(super) use super::slot::{
@@ -93,10 +93,10 @@ impl StreamAccumulator {
         output_index: usize,
         kind: OutputItemKind<'_>,
         item_id: Option<&ProviderItemId>,
-        call_id: Option<&str>,
+        call_id: Option<&ProviderCallId>,
     ) -> Option<OutputSlotKey> {
         if kind == OutputItemKind::FunctionCall {
-            let incoming_cid = call_id.map(str::trim).filter(|text| !text.is_empty());
+            let incoming_cid = call_id;
             if let Some(cid) = incoming_cid {
                 if let Some(key) = self
                     .items
@@ -104,7 +104,7 @@ impl StreamAccumulator {
                     .rev()
                     .find_map(|(&key, state)| match state {
                         OutputItemState::FunctionCall(fc)
-                            if fc.raw_call_id.as_deref().map(str::trim) == Some(cid) =>
+                            if fc.raw_call_id.as_deref().map(str::trim) == Some(cid.as_str()) =>
                         {
                             Some(key)
                         }
@@ -132,7 +132,7 @@ impl StreamAccumulator {
                             .as_ref()
                             .is_some_and(|ex_id| ex_id != inc_id)
                     }) && incoming_cid.is_some_and(|inc_cid| {
-                        existing_cid.is_some_and(|ex_cid| ex_cid != inc_cid)
+                        existing_cid.is_some_and(|ex_cid| ex_cid != inc_cid.as_str())
                     });
                     (!distinct_call).then_some(key)
                 });
@@ -204,7 +204,7 @@ impl StreamAccumulator {
         kind: OutputItemKind<'_>,
         output_index: Option<usize>,
         item_id: Option<&ProviderItemId>,
-        call_id: Option<&str>,
+        call_id: Option<&ProviderCallId>,
     ) -> Result<OutputSlotKey, AzureError> {
         if let Some(id) = item_id {
             if let Some(&key) = self.item_id_to_index.get(id) {

@@ -47,6 +47,9 @@ pub enum AzureError {
     /// or forbidden redirect policy (RFC-0001 R19, B5).
     #[error("invalid Azure OpenAI Responses provider config: {0}")]
     InvalidConfig(String),
+    /// A caller supplied a request option that this provider cannot represent safely.
+    #[error("invalid Azure OpenAI Responses request argument: {0}")]
+    InvalidArgument(String),
 
     /// Native Azure Entra ID, Managed Identity `IMDS`, or Azure CLI authentication error.
     ///
@@ -215,7 +218,9 @@ impl From<AzureError> for SdkError {
         match err {
             AzureError::Broker(sdk_err) => sdk_err,
             AzureError::Contract(contract_err) => Self::Contract(contract_err),
-            AzureError::InvalidConfig(msg) => Self::InvalidArgument(msg),
+            AzureError::InvalidConfig(msg) | AzureError::InvalidArgument(msg) => {
+                Self::InvalidArgument(msg)
+            }
             AzureError::HttpStatus {
                 status,
                 ref provider_code,
