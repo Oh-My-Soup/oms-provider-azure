@@ -8,7 +8,7 @@ pub use oms_contracts::{CacheRetention, ServiceTier};
 use oms_contracts::{
     ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
 };
-pub use oms_provider_support::{LogicalCallIdAllocator, RetryPolicy};
+pub use oms_provider_support::{ImageDetail, LogicalCallIdAllocator, RetryPolicy};
 pub use oms_sdk::{
     AtomicEpochProvider, Clock, EpochProvider, EpochSnapshot, FixedClock, StaticEpochProvider,
     SystemClock,
@@ -42,6 +42,8 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 
 /// Default ephemeral continuation TTL in milliseconds (1 hour).
 pub const DEFAULT_CONTINUATION_TTL_MS: u64 = 3_600_000;
+/// Default aggregate raw-image byte budget for one Azure Responses request.
+pub const DEFAULT_MAX_REQUEST_IMAGE_BYTES: usize = oms_provider_support::MAX_INLINE_IMAGE_BYTES;
 
 /// Family of a deployment for [`ReplayCompatibilityKey`]: its name without the date of a model
 /// snapshot, such as `gpt-5.4` for `gpt-5.4-2026-03-05`.
@@ -278,6 +280,13 @@ pub struct AzureOpenAiResponsesConfig {
     /// Optional Azure Responses `store` flag (`Some(true)` / `Some(false)` / `None` to omit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_responses: Option<bool>,
+    /// Optional vision detail hint forwarded on native `input_image` blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_detail: Option<ImageDetail>,
+    /// Aggregate raw-image byte budget for one request. Newest images are kept first and older
+    /// images that exceed the remaining budget degrade to text placeholders.
+    #[serde(default = "default_max_request_image_bytes")]
+    pub max_request_image_bytes: usize,
     /// Bounded pre-delta transient HTTP and empty-completion retry policy (`R9`, `R13`).
     #[serde(default)]
     pub retry_policy: RetryPolicy,
@@ -285,6 +294,9 @@ pub struct AzureOpenAiResponsesConfig {
 
 const fn default_timeout_ms() -> u64 {
     DEFAULT_TIMEOUT_MS
+}
+const fn default_max_request_image_bytes() -> usize {
+    DEFAULT_MAX_REQUEST_IMAGE_BYTES
 }
 
 #[expect(
@@ -340,6 +352,8 @@ impl AzureOpenAiResponsesConfig {
             continuation_ttl_ms: Some(DEFAULT_CONTINUATION_TTL_MS),
             stream: true,
             store_responses: None,
+            image_detail: None,
+            max_request_image_bytes: DEFAULT_MAX_REQUEST_IMAGE_BYTES,
             retry_policy: RetryPolicy::default(),
         }
     }
@@ -376,6 +390,8 @@ impl AzureOpenAiResponsesConfig {
             continuation_ttl_ms: Some(DEFAULT_CONTINUATION_TTL_MS),
             stream: true,
             store_responses: None,
+            image_detail: None,
+            max_request_image_bytes: DEFAULT_MAX_REQUEST_IMAGE_BYTES,
             retry_policy: RetryPolicy::default(),
         }
     }
@@ -478,6 +494,18 @@ impl AzureOpenAiResponsesConfig {
         self
     }
 
+    /// Configure the vision detail hint sent on native `input_image` blocks.
+    pub const fn with_image_detail(mut self, image_detail: ImageDetail) -> Self {
+        self.image_detail = Some(image_detail);
+        self
+    }
+
+    /// Configure the aggregate raw-image budget for one request.
+    pub const fn with_max_request_image_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_request_image_bytes = max_bytes;
+        self
+    }
+
     /// Configure the bounded pre-delta transient HTTP and empty-completion [`RetryPolicy`].
     pub const fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
         self.retry_policy = retry_policy;
@@ -526,6 +554,14 @@ impl AzureOpenAiResponsesConfig {
             return Err(AzureError::InvalidConfig(
                 "timeout_ms must be greater than zero".to_owned(),
             ));
+        }
+        if self.max_request_image_bytes == 0
+            || self.max_request_image_bytes > oms_provider_support::MAX_INLINE_IMAGE_BYTES
+        {
+            return Err(AzureError::InvalidConfig(format!(
+                "max_request_image_bytes must be in 1..={}",
+                oms_provider_support::MAX_INLINE_IMAGE_BYTES
+            )));
         }
         // RFC-0001 R19 / B5: Provider enforces strict redirect policies (DenyAll or SameOriginOnly).
         match &self.redirect_policy {

@@ -2181,7 +2181,8 @@ async fn parallel_function_calls_reusing_same_output_index_preserve_both_when_id
 
 #[tokio::test]
 async fn real_server_omitted_and_colliding_output_index_streams_preserve_all_items() {
-    // 1. llama.cpp (ggml-org/llama.cpp#30863): omits `output_index` on every stream event.
+    // 1. Pre-ggml-org/llama.cpp#30863: every event omits `output_index`, and all
+    // `output_item.done` frames arrive together after the last delta.
     let llama_cpp_stream = [
         frame(&json!({
             "type": "response.output_item.added",
@@ -2191,22 +2192,11 @@ async fn real_server_omitted_and_colliding_output_index_streams_preserve_all_ite
             "type": "response.reasoning_summary_text.delta", "item_id": "rs_1", "delta": "Check file"
         })),
         frame(&json!({
-            "type": "response.output_item.done",
-            "item": {"type": "reasoning", "id": "rs_1", "summary": [{"text": "Check file"}]}
-        })),
-        frame(&json!({
             "type": "response.output_item.added",
             "item": {"type": "message", "id": "msg_1", "content": []}
         })),
         frame(&json!({
             "type": "response.output_text.delta", "item_id": "msg_1", "delta": "Reading now."
-        })),
-        frame(&json!({
-            "type": "response.output_item.done",
-            "item": {
-                "type": "message", "id": "msg_1",
-                "content": [{"type": "output_text", "text": "Reading now."}]
-            }
         })),
         frame(&json!({
             "type": "response.output_item.added",
@@ -2218,6 +2208,17 @@ async fn real_server_omitted_and_colliding_output_index_streams_preserve_all_ite
         frame(&json!({
             "type": "response.function_call_arguments.delta", "item_id": "fc_1",
             "delta": "{\"path\":\"Cargo.toml\"}"
+        })),
+        frame(&json!({
+            "type": "response.output_item.done",
+            "item": {"type": "reasoning", "id": "rs_1", "summary": [{"text": "Check file"}]}
+        })),
+        frame(&json!({
+            "type": "response.output_item.done",
+            "item": {
+                "type": "message", "id": "msg_1",
+                "content": [{"type": "output_text", "text": "Reading now."}]
+            }
         })),
         frame(&json!({
             "type": "response.output_item.done",
@@ -2255,7 +2256,8 @@ async fn real_server_omitted_and_colliding_output_index_streams_preserve_all_ite
         json!({"path": "Cargo.toml"})
     );
 
-    // 2. Ollama (ollama/ollama#18798): reuses `output_index: 0` for text and the function call.
+    // 2. Ollama (ollama/ollama#18798): reuses `output_index: 0`, omits the message
+    // `output_item.done`, and lists the function call before the message in the terminal output.
     let ollama_stream = [
         frame(&json!({
             "type": "response.output_item.added", "output_index": 0,
@@ -2264,13 +2266,6 @@ async fn real_server_omitted_and_colliding_output_index_streams_preserve_all_ite
         frame(&json!({
             "type": "response.output_text.delta", "output_index": 0, "item_id": "msg_1",
             "delta": "Let me inspect that."
-        })),
-        frame(&json!({
-            "type": "response.output_item.done", "output_index": 0,
-            "item": {
-                "type": "message", "id": "msg_1",
-                "content": [{"type": "output_text", "text": "Let me inspect that."}]
-            }
         })),
         frame(&json!({
             "type": "response.output_item.added", "output_index": 0,
@@ -2296,12 +2291,12 @@ async fn real_server_omitted_and_colliding_output_index_streams_preserve_all_ite
                 "id": "resp_ollama", "status": "completed",
                 "output": [
                     {
-                        "type": "message", "id": "msg_1",
-                        "content": [{"type": "output_text", "text": "Let me inspect that."}]
-                    },
-                    {
                         "type": "function_call", "id": "fc_1", "call_id": "call_1",
                         "name": "read_file", "arguments": "{\"path\":\"src/lib.rs\"}"
+                    },
+                    {
+                        "type": "message", "id": "msg_1",
+                        "content": [{"type": "output_text", "text": "Let me inspect that."}]
                     }
                 ]
             }

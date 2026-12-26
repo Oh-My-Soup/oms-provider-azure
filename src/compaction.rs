@@ -325,9 +325,6 @@ pub fn encode_azure_compaction_request(
     if let Some(resolver) = encode_options.image_resolver {
         full_history_opts = full_history_opts.with_image_resolver(resolver);
     }
-    if let Some(detail) = encode_options.image_detail {
-        full_history_opts = full_history_opts.with_image_detail(detail);
-    }
     if let Some(req_opts) = effective_req_options {
         full_history_opts = full_history_opts.with_request_options(req_opts);
     }

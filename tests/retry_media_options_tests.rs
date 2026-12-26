@@ -4,8 +4,9 @@
 //! - Turn-start epoch snapshotting, non-retry of `TimedOut` or post-delta failures (`R9`, `R13`),
 //!   and delivery of `RequestAcknowledged` on pre-delta failed responses
 //! - Safe benign empty-completion retry via shared `oms_provider_support::retry` classification
-//! - Native multimodal `ImageRef` wire encoding (`input_image` data URIs) with placeholder fallback
-//!   when no resolver or blob is available, and fail-closed digest/MIME/size validation
+//! - Native multimodal `ImageRef` wire encoding (`input_image` data URIs) with an aggregate
+//!   newest-first byte budget; missing, unsupported-MIME, and oversized images degrade to text
+//!   placeholders, while only a content-digest mismatch fails closed
 //! - `ModelRequestOptions` (`ServiceTier`, `CacheRetention`, `SamplingParams`) via
 //!   `Provider::stream_turn_with_options`.
 
@@ -1145,11 +1146,11 @@ async fn multimodal_image_ref_encodes_native_input_image_data_uri_over_live_http
         "gpt-5.4",
         ProviderAccountAffinity::new("acct-vision").unwrap(),
         handle,
-    );
+    )
+    .with_image_detail(ImageDetail::High);
     let provider = AzureOpenAiResponsesProvider::new(config, broker)
         .unwrap()
-        .with_image_resolver(Arc::new(image_resolver))
-        .with_image_detail(ImageDetail::High);
+        .with_image_resolver(Arc::new(image_resolver));
 
     let call = ToolCallSpec {
         logical_call_id: LogicalCallId::new(1),
@@ -1407,6 +1408,75 @@ async fn multimodal_image_ref_degrades_unresolvable_images_to_placeholder_and_fa
         AzureError::ImageEncode(ImageEncodeError::DigestMismatch(_))
     ));
 }
+#[test]
+fn aggregate_image_budget_keeps_newest_images_and_degrades_older_ones() {
+    let payloads = [b"old".as_slice(), b"mid".as_slice(), b"new".as_slice()];
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    let mut messages = Vec::new();
+    for (idx, bytes) in payloads.into_iter().enumerate() {
+        let blob_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(bytes));
+        resolver.insert(blob_ref.clone(), bytes.to_vec());
+        messages.push(user_message(
+            u64::try_from(idx + 1).unwrap(),
+            vec![ContentBlock::ImageRef {
+                blob_ref,
+                media_type: "image/png".to_owned(),
+            }],
+        ));
+    }
+
+    let config = sample_config().with_max_request_image_bytes(6);
+    let encoded = encode_azure_responses_request_with_options(
+        &config,
+        &basic_plan(messages),
+        &EncodeOptions::new(1_700_800_000_000).with_image_resolver(&resolver),
+    )
+    .unwrap();
+
+    assert_eq!(encoded.body["input"][0]["content"][0]["type"], "input_text");
+    assert_eq!(
+        encoded.body["input"][1]["content"][0]["type"],
+        "input_image"
+    );
+    assert_eq!(
+        encoded.body["input"][2]["content"][0]["type"],
+        "input_image"
+    );
+}
+
+#[test]
+fn reasoning_models_omit_sampling_except_gpt_6_astra() {
+    let sampling = SamplingParams::new()
+        .with_temperature(0.4)
+        .unwrap()
+        .with_top_p(0.85)
+        .unwrap();
+    let request_options = ModelRequestOptions::new().with_sampling(sampling).unwrap();
+
+    for model in ["o1", "o3-mini", "o4-mini", "gpt-5.4", "gpt-6-pro"] {
+        let mut plan = simple_text_plan("reason");
+        plan.model = model.to_owned();
+        let encoded = encode_azure_responses_request_with_options(
+            &sample_config(),
+            &plan,
+            &EncodeOptions::new(1).with_request_options(&request_options),
+        )
+        .unwrap();
+        assert!(encoded.body.get("temperature").is_none(), "{model}");
+        assert!(encoded.body.get("top_p").is_none(), "{model}");
+    }
+
+    let mut astra = simple_text_plan("reason");
+    astra.model = "gpt-6-astra-2026-11-01".to_owned();
+    let encoded = encode_azure_responses_request_with_options(
+        &sample_config(),
+        &astra,
+        &EncodeOptions::new(1).with_request_options(&request_options),
+    )
+    .unwrap();
+    assert_eq!(encoded.body["temperature"], 0.4);
+    assert_eq!(encoded.body["top_p"], 0.85);
+}
 
 // ============================================================================
 // `ModelRequestOptions` Support + Backwards Compatibility
@@ -1440,7 +1510,7 @@ async fn stream_turn_with_options_maps_service_tier_cache_retention_and_sampling
     let (handle, broker) = build_scoped_broker(&resolved_url, "az-opt-key", "secret-opt");
     let config = AzureOpenAiResponsesConfig::from_base_url(
         &base_url,
-        "gpt-5.4",
+        "gpt-6-astra",
         ProviderAccountAffinity::new("acct-opt").unwrap(),
         handle,
     )
@@ -1448,6 +1518,11 @@ async fn stream_turn_with_options_maps_service_tier_cache_retention_and_sampling
     .with_max_output_tokens(512);
 
     let provider = AzureOpenAiResponsesProvider::new(config, broker).unwrap();
+    let astra_plan = |prompt: &str| {
+        let mut plan = simple_text_plan(prompt);
+        plan.model = "gpt-6-astra".to_owned();
+        plan
+    };
 
     // 1. Full ModelRequestOptions via Provider::stream_turn_with_options.
     let sampling = SamplingParams::new()
@@ -1455,11 +1530,7 @@ async fn stream_turn_with_options_maps_service_tier_cache_retention_and_sampling
         .unwrap()
         .with_top_p(0.9)
         .unwrap()
-        .with_top_k(40)
-        .unwrap()
         .with_max_output_tokens(1024)
-        .unwrap()
-        .with_stop_sequences(vec!["END".to_owned(), "###".to_owned()])
         .unwrap();
     let opts_fast = ModelRequestOptions::new()
         .with_service_tier(ServiceTier::Fast)
@@ -1468,7 +1539,7 @@ async fn stream_turn_with_options_maps_service_tier_cache_retention_and_sampling
         .unwrap();
     let (tx1, _rx1) = mpsc::channel(16);
     provider
-        .stream_turn_with_options(simple_text_plan("fast").with_options(opts_fast), tx1)
+        .stream_turn_with_options(astra_plan("fast").with_options(opts_fast), tx1)
         .await
         .unwrap();
 
@@ -1478,7 +1549,7 @@ async fn stream_turn_with_options_maps_service_tier_cache_retention_and_sampling
         .with_cache_retention(CacheRetention::Ephemeral);
     let (tx2, _rx2) = mpsc::channel(16);
     provider
-        .stream_turn_with_options(simple_text_plan("slow").with_options(opts_slow), tx2)
+        .stream_turn_with_options(astra_plan("slow").with_options(opts_slow), tx2)
         .await
         .unwrap();
 
@@ -1486,14 +1557,14 @@ async fn stream_turn_with_options_maps_service_tier_cache_retention_and_sampling
     let opts_ultra = ModelRequestOptions::new().with_service_tier(ServiceTier::UltraFast);
     let (tx3, _rx3) = mpsc::channel(16);
     provider
-        .stream_turn_with_options(simple_text_plan("ultra").with_options(opts_ultra), tx3)
+        .stream_turn_with_options(astra_plan("ultra").with_options(opts_ultra), tx3)
         .await
         .unwrap();
 
     // 4. Backwards-compatible Provider::stream_turn preserves config defaults and omits option fields.
     let (tx4, _rx4) = mpsc::channel(16);
     provider
-        .stream_turn(simple_text_plan("legacy"), tx4)
+        .stream_turn(astra_plan("legacy"), tx4)
         .await
         .unwrap();
 
@@ -1623,7 +1694,7 @@ async fn service_tier_change_via_model_request_options_triggers_clean_continuati
 }
 
 #[test]
-fn config_retry_policy_deserializes_with_defaults_and_exposes_accessor() {
+fn config_owns_retry_and_image_settings_with_safe_defaults() {
     let legacy_json = json!({
         "azure_resource_name": "contoso-legacy",
         "model": "gpt-5.4",
@@ -1634,50 +1705,69 @@ fn config_retry_policy_deserializes_with_defaults_and_exposes_accessor() {
     });
     let decoded: AzureOpenAiResponsesConfig = serde_json::from_value(legacy_json).unwrap();
     assert_eq!(decoded.retry_policy, RetryPolicy::default());
+    assert_eq!(decoded.image_detail, None);
+    assert_eq!(decoded.max_request_image_bytes, MAX_INLINE_IMAGE_BYTES);
 
     let custom_policy = RetryPolicy::default()
         .with_max_attempts(6)
         .with_empty_completion_retries(1);
-    let configured = decoded.with_retry_policy(custom_policy);
+    let configured = decoded
+        .with_retry_policy(custom_policy)
+        .with_image_detail(ImageDetail::High)
+        .with_max_request_image_bytes(1024);
     assert_eq!(configured.retry_policy, custom_policy);
+    assert_eq!(configured.image_detail, Some(ImageDetail::High));
+    assert_eq!(configured.max_request_image_bytes, 1024);
 
     let broker = Arc::new(QueuedStreamBroker::default());
     let provider = AzureOpenAiResponsesProvider::new(configured, broker).unwrap();
-    assert_eq!(provider.retry_policy(), custom_policy);
+    assert_eq!(provider.config().retry_policy, custom_policy);
+    assert_eq!(provider.config().image_detail, Some(ImageDetail::High));
+    for invalid_budget in [0, MAX_INLINE_IMAGE_BYTES + 1] {
+        let invalid = sample_config().with_max_request_image_bytes(invalid_budget);
+        assert!(matches!(
+            invalid.validate(),
+            Err(AzureError::InvalidConfig(message))
+                if message.contains("max_request_image_bytes")
+        ));
+    }
 }
 
-#[test]
-fn encode_responses_request_omits_unsupported_stop_and_top_k_sampling_fields() {
-    let sampling = SamplingParams::new()
-        .with_temperature(0.4)
-        .unwrap()
-        .with_top_p(0.85)
-        .unwrap()
-        .with_top_k(32)
-        .unwrap()
-        .with_max_output_tokens(2048)
-        .unwrap()
+#[tokio::test]
+async fn unsupported_stop_sequences_and_top_k_fail_as_invalid_arguments_before_http() {
+    let top_k = SamplingParams::new().with_top_k(32).unwrap();
+    let stop = SamplingParams::new()
         .with_stop_sequences(vec!["STOP".to_owned(), "DONE".to_owned()])
         .unwrap();
-    let request_options = ModelRequestOptions::new().with_sampling(sampling).unwrap();
 
-    for cfg in [
-        sample_config(),
-        sample_config().with_api_version("2025-04-01-preview"),
-    ] {
-        let encoded = encode_azure_responses_request_with_options(
-            &cfg,
-            &simple_text_plan("check sampling"),
+    for (parameter, sampling) in [("top_k", top_k), ("stop_sequences", stop)] {
+        let request_options = ModelRequestOptions::new().with_sampling(sampling).unwrap();
+        let direct = encode_azure_responses_request_with_options(
+            &sample_config(),
+            &simple_text_plan("reject unsupported sampling"),
             &EncodeOptions::new(1_700_800_000_000).with_request_options(&request_options),
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(
+            matches!(&direct, AzureError::InvalidArgument(message) if message.contains(parameter)),
+            "unexpected direct error for {parameter}: {direct:?}"
+        );
 
-        assert_eq!(encoded.body["temperature"], 0.4);
-        assert_eq!(encoded.body["top_p"], 0.85);
-        assert_eq!(encoded.body["max_output_tokens"], 2048);
-        assert!(encoded.body.get("stop").is_none());
-        assert!(encoded.body.get("stop_sequences").is_none());
-        assert!(encoded.body.get("top_k").is_none());
+        let broker = Arc::new(QueuedStreamBroker::default());
+        let provider = AzureOpenAiResponsesProvider::new(sample_config(), broker.clone()).unwrap();
+        let (tx, _rx) = mpsc::channel(4);
+        let sdk_error = provider
+            .stream_turn_with_options(
+                simple_text_plan("reject unsupported sampling").with_options(request_options),
+                tx,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&sdk_error, SdkError::InvalidArgument(message) if message.contains(parameter)),
+            "unexpected SDK error for {parameter}: {sdk_error:?}"
+        );
+        assert_eq!(broker.request_count(), 0);
     }
 }
 
@@ -1811,7 +1901,6 @@ async fn dropping_event_receiver_during_retry_backoff_aborts_promptly_without_se
     });
 
     first_attempt_sent.notified().await;
-    tokio::time::sleep(Duration::from_millis(20)).await;
     drop(rx);
 
     let err = tokio::time::timeout(Duration::from_secs(2), handle)
@@ -1878,7 +1967,6 @@ async fn dropping_event_receiver_during_retry_backoff_aborts_promptly_without_se
     });
 
     response_sent.notified().await;
-    tokio::time::sleep(Duration::from_millis(20)).await;
     drop(rx_live);
 
     let live_err = tokio::time::timeout(Duration::from_secs(2), live_handle)
@@ -1940,7 +2028,6 @@ async fn dropping_event_receiver_during_empty_completion_aborts_without_empty_re
     });
 
     first_sent.notified().await;
-    tokio::time::sleep(Duration::from_millis(20)).await;
     drop(rx_backoff);
 
     let err = tokio::time::timeout(Duration::from_secs(2), handle)
@@ -1953,7 +2040,7 @@ async fn dropping_event_receiver_during_empty_completion_aborts_without_empty_re
     assert!(started.elapsed() < Duration::from_secs(2));
 
     // 2. Receiver dropped while SSE stream is open after `response.created`, before `response.completed`.
-    let (chunk_tx, chunk_rx) = mpsc::channel(4);
+    let (chunk_tx, chunk_rx) = mpsc::channel(1);
     let stream_started = Arc::new(Notify::new());
     let stream_broker = Arc::new(ChannelStreamBroker {
         requests: Mutex::new(0),
@@ -1983,7 +2070,10 @@ async fn dropping_event_receiver_during_empty_completion_aborts_without_empty_re
         .into_bytes()))
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(15)).await;
+    chunk_tx
+        .send(Ok(Vec::new()))
+        .await
+        .expect("parser consumed the created frame");
     drop(rx_stream);
 
     let stream_err = tokio::time::timeout(Duration::from_secs(2), stream_handle)
@@ -2396,7 +2486,10 @@ fn an_image_that_became_available_replaces_its_placeholder() {
         assert_eq!(third.strategy, RequestReplayStrategy::Continuation);
         assert!(!third.body.to_string().contains("data:image/png;base64,"));
 
-        let other_detail = available.with_image_detail(ImageDetail::High);
-        assert_eq!(encode(&third_plan, &other_detail).strategy, changed);
+        let detail_config = sample_config().with_image_detail(ImageDetail::High);
+        let other_detail =
+            encode_azure_responses_request_with_options(&detail_config, &third_plan, &available)
+                .unwrap();
+        assert_eq!(other_detail.strategy, changed);
     }
 }

@@ -27,7 +27,7 @@ use oms_contracts::{
     ReplayCompatibilityKey, SamplingParams, ToolDescriptor, ToolOutcome, ToolResultBlock,
 };
 pub use oms_provider_support::{
-    EncodedImageBlock, ImageDetail, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
+    EncodedImageBlock, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
     InMemoryImagePayloadResolver, encode_tool_outcome,
 };
 use oms_provider_support::{
@@ -45,8 +45,8 @@ use self::{
 };
 use crate::{
     config::{
-        AzureOpenAiResponsesConfig, AzureServiceTier, PROVIDER_MODULE_ID, resolve_azure_endpoint,
-        resolve_deployment_name,
+        AzureOpenAiResponsesConfig, AzureServiceTier, ImageDetail, PROVIDER_MODULE_ID,
+        resolve_azure_endpoint, resolve_deployment_name,
     },
     error::{AzureError, MalformedCorrelationKind, scrub_error_label},
     replay::{ReplayPayloadStore, load_native_compaction_prefix, load_reasoning_items},
@@ -75,8 +75,6 @@ pub struct EncodeOptions<'a> {
     pub omit_encrypted_reasoning: bool,
     /// Optional resolver loading raw image bytes for canonical [`ContentBlock::ImageRef`] blocks.
     pub image_resolver: Option<&'a dyn ImagePayloadResolver>,
-    /// Optional vision detail hint forwarded on encoded `input_image` blocks.
-    pub image_detail: Option<ImageDetail>,
     /// Optional per-request [`ModelRequestOptions`] (`ServiceTier`, `CacheRetention`,
     /// `SamplingParams`).
     pub request_options: Option<&'a ModelRequestOptions>,
@@ -92,7 +90,6 @@ impl<'a> EncodeOptions<'a> {
             replay_store: None,
             omit_encrypted_reasoning: false,
             image_resolver: None,
-            image_detail: None,
             request_options: None,
         }
     }
@@ -131,12 +128,6 @@ impl<'a> EncodeOptions<'a> {
     /// [`ContentBlock::ImageRef`] blocks as native `input_image` data URIs.
     pub const fn with_image_resolver(mut self, resolver: &'a dyn ImagePayloadResolver) -> Self {
         self.image_resolver = Some(resolver);
-        self
-    }
-
-    /// Supply an optional [`ImageDetail`] hint forwarded on encoded `input_image` blocks.
-    pub const fn with_image_detail(mut self, detail: ImageDetail) -> Self {
-        self.image_detail = Some(detail);
         self
     }
 
@@ -338,6 +329,18 @@ pub fn encode_azure_responses_request_with_options(
     config.validate()?;
     if let Some(request_options) = options.request_options {
         request_options.validate()?;
+        if let Some(sampling) = request_options.sampling.as_ref() {
+            if sampling.top_k().is_some() {
+                return Err(AzureError::InvalidArgument(
+                    "Azure OpenAI Responses does not support `top_k`".to_owned(),
+                ));
+            }
+            if !sampling.stop_sequences().is_empty() {
+                return Err(AzureError::InvalidArgument(
+                    "Azure OpenAI Responses does not support `stop_sequences`".to_owned(),
+                ));
+            }
+        }
     }
     let endpoint_url = resolve_azure_endpoint(config)?.to_string();
     let deployment_name = resolve_deployment_name(config, effective_model(config, plan));
@@ -450,17 +453,19 @@ pub fn encode_azure_responses_request_with_options(
     let (earlier, current) = new
         .split_at_checked(turn_local_position(new))
         .unwrap_or((new, &[]));
-    let media_ctx = ImageEncodeContext {
-        resolver: options.image_resolver,
-        detail: options.image_detail,
-    };
+    let mut media_ctx = ImageEncodeContext::new(
+        new,
+        options.image_resolver,
+        config.image_detail,
+        config.max_request_image_bytes,
+    )?;
     let mut expected_call_order = last_call_order(known);
     encode_message_slice(
         earlier,
         &call_id_by_logical,
         &mut expected_call_order,
         &reasoning_items,
-        media_ctx,
+        &mut media_ctx,
         &mut input,
     )?;
     for text in &contributions.turn_local {
@@ -471,7 +476,7 @@ pub fn encode_azure_responses_request_with_options(
         &call_id_by_logical,
         &mut expected_call_order,
         &reasoning_items,
-        media_ctx,
+        &mut media_ctx,
         &mut input,
     )?;
 
@@ -481,7 +486,7 @@ pub fn encode_azure_responses_request_with_options(
         &covered_entries,
         resolved_service_tier,
         &input.native_images,
-        options.image_detail,
+        config.image_detail,
     );
 
     // Build Azure OpenAI Responses request body.
@@ -508,15 +513,14 @@ pub fn encode_azure_responses_request_with_options(
         .request_options
         .and_then(|opts| opts.sampling.as_ref())
     {
-        if let Some(temperature) = sampling.temperature() {
-            body.insert("temperature".to_owned(), json!(temperature));
+        if model_supports_sampling(effective_model(config, plan)) {
+            if let Some(temperature) = sampling.temperature() {
+                body.insert("temperature".to_owned(), json!(temperature));
+            }
+            if let Some(top_p) = sampling.top_p() {
+                body.insert("top_p".to_owned(), json!(top_p));
+            }
         }
-        if let Some(top_p) = sampling.top_p() {
-            body.insert("top_p".to_owned(), json!(top_p));
-        }
-        // Azure OpenAI Responses API does not support top-level `top_k` or `stop`;
-        // omit both rather than sending unsupported top-level parameters while still
-        // validating them above via `ModelRequestOptions::validate()`.
     }
     if let Some(store) = config.store_responses {
         body.insert("store".to_owned(), Value::Bool(store));
@@ -578,6 +582,20 @@ pub fn encode_azure_responses_request_with_options(
         compatibility_key: compat_key,
         delivered_injection_ids: contributions.delivered_injection_ids,
     })
+}
+/// Whether Azure accepts temperature/top-p sampling for this logical model.
+///
+/// Azure reasoning families reject these fields, except for GPT-6 Astra variants.
+fn model_supports_sampling(model: &str) -> bool {
+    let model = model.trim().to_ascii_lowercase();
+    let gpt_6_astra = model.starts_with("gpt-6") && model.contains("astra");
+    let reasoning_model = ["o1", "o3", "o4", "gpt-5", "gpt-6"].iter().any(|prefix| {
+        model == *prefix
+            || model
+                .strip_prefix(prefix)
+                .is_some_and(|suffix| matches!(suffix.as_bytes().first(), Some(b'-' | b'.' | b'_')))
+    });
+    !reasoning_model || gpt_6_astra
 }
 
 /// A valid continuation: what the server has, and where the new messages start.
@@ -708,15 +726,15 @@ fn last_call_order(messages: &[CanonicalMessage]) -> Vec<(LogicalCallId, Option<
 
 fn encode_tool_result_output(
     outcome: &ToolOutcome,
-    media_ctx: ImageEncodeContext<'_>,
+    media_ctx: &mut ImageEncodeContext,
     native_images: &mut ImageSet,
-) -> Result<Value, AzureError> {
+) -> Value {
     if let ToolOutcome::Completed { output } = outcome {
         let has_image = output
             .content_blocks
             .iter()
             .any(|block| matches!(block, ContentBlock::ImageRef { .. }));
-        if has_image && media_ctx.resolver.is_some() {
+        if has_image {
             let mut parts = Vec::new();
             let mut resolved_any_image = false;
             for block in &output.content_blocks {
@@ -729,7 +747,7 @@ fn encode_tool_result_output(
                         media_type,
                     } => {
                         let part =
-                            encode_image_part(blob_ref, media_type, media_ctx, native_images)?;
+                            encode_image_part(blob_ref, media_type, media_ctx, native_images);
                         resolved_any_image |=
                             part.get("type").and_then(Value::as_str) == Some("input_image");
                         parts.push(part);
@@ -758,11 +776,11 @@ fn encode_tool_result_output(
                 }
             }
             if resolved_any_image {
-                return Ok(Value::Array(parts));
+                return Value::Array(parts);
             }
         }
     }
-    Ok(Value::String(encode_tool_outcome(outcome)))
+    Value::String(encode_tool_outcome(outcome))
 }
 
 fn encode_message_slice(
@@ -770,7 +788,7 @@ fn encode_message_slice(
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
     expected_call_order: &mut Vec<(LogicalCallId, Option<ProviderCallId>)>,
     reasoning_items: &HashMap<String, String>,
-    media_ctx: ImageEncodeContext<'_>,
+    media_ctx: &mut ImageEncodeContext,
     input: &mut InputItems,
 ) -> Result<(), AzureError> {
     let mut idx = 0;
@@ -806,7 +824,7 @@ fn encode_message_slice(
                                 media_type,
                                 media_ctx,
                                 &mut input.native_images,
-                            )?);
+                            ));
                         }
                         ContentBlock::ArtifactRef {
                             blob_ref,
@@ -930,7 +948,7 @@ fn emit_ordered_tool_results(
     results: &[&ToolResultBlock],
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
     expected_call_order: &[(LogicalCallId, Option<ProviderCallId>)],
-    media_ctx: ImageEncodeContext<'_>,
+    media_ctx: &mut ImageEncodeContext,
     input: &mut InputItems,
 ) -> Result<(), AzureError> {
     let ordered = order_tool_results(results, call_id_by_logical, expected_call_order).map_err(
@@ -948,7 +966,7 @@ fn emit_ordered_tool_results(
 
     for (native_id, result) in ordered {
         let output =
-            encode_tool_result_output(&result.outcome, media_ctx, &mut input.native_images)?;
+            encode_tool_result_output(&result.outcome, media_ctx, &mut input.native_images);
         input.items.push(json!({
             "type": "function_call_output",
             "call_id": native_id,

@@ -1,6 +1,6 @@
 //! Entry points for SSE and JSON responses, and the events of a stream.
 
-use oms_contracts::{ProviderEvent, ProviderItemId, ProviderTurnResult};
+use oms_contracts::{ProviderCallId, ProviderEvent, ProviderItemId, ProviderTurnResult};
 use oms_provider_support::{
     ResponseBody, SseDecoder, SseUtf8Error, StreamHealChunk, retry::EventGate,
 };
@@ -15,7 +15,7 @@ use super::{
         parse_non_call_item_id,
     },
     finish::{finalize_turn, malformed_correlation},
-    gate::{ensure_acknowledged, race_receiver_closed, send_event},
+    gate::{ensure_acknowledged, send_event},
     output_items::{
         ResponseObjectInput, extract_message_refusal, ingest_output_item, ingest_response_object,
         response_is_terminal_isolated_or_failed,
@@ -31,25 +31,17 @@ use crate::{
 /// Read a successful response routed through a shared pre-delta [`EventGate`] so the first
 /// `RequestAcknowledged` arrives immediately while retries never duplicate acknowledgements
 /// or terminal events (`R9`, `R13`, `CS-85`).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal parser entry point threading body, context, continuation flag, allocator, event sink, gate, replay store, and guards"
-)]
 pub(crate) async fn parse_response_gated(
     mut body: ResponseBody,
     ctx: &ParseContext,
     allow_continuation: bool,
     id_alloc: &LogicalCallIdAllocator,
-    event_tx: &mpsc::Sender<ProviderEvent>,
     gate: &mut EventGate<'_>,
     replay_store: &dyn ReplayPayloadStore,
     guards: &AzureStreamGuards,
 ) -> Result<ProviderTurnResult, AzureError> {
-    if gate.is_receiver_closed() {
-        return Err(AzureError::StreamReceiverClosed);
-    }
-    if !race_receiver_closed(body.is_sse(), event_tx).await?? {
-        let json_bytes = race_receiver_closed(body.read_to_end(), event_tx).await??;
+    if !body.is_sse().await? {
+        let json_bytes = body.read_to_end().await?;
         let mut active_guards = ActiveStreamGuards::new(guards);
         let acc = read_response_body(&json_bytes, ctx, id_alloc, gate, &mut active_guards).await?;
         if !acc.is_isolated_or_aborted() {
@@ -67,7 +59,7 @@ pub(crate) async fn parse_response_gated(
     }
 
     let mut parser = AzureSseParser::with_stream_guards(guards);
-    while let Some(chunk) = race_receiver_closed(body.next_chunk(), event_tx).await?? {
+    while let Some(chunk) = body.next_chunk().await? {
         if parser
             .push_chunk_into_gate(&chunk, ctx, id_alloc, gate)
             .await?
@@ -369,8 +361,11 @@ fn ingest_item_event<'a>(
     let item_id = parse_item_id_for_kind(item.get("id").and_then(Value::as_str), kind)?;
     let call_id = (kind == OutputItemKind::FunctionCall)
         .then(|| item.get("call_id").and_then(Value::as_str))
-        .flatten();
-    let slot_key = acc.resolve_item_key(kind, output_index, item_id.as_ref(), call_id)?;
+        .flatten()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .and_then(|raw| ProviderCallId::new(raw).ok());
+    let slot_key = acc.resolve_item_key(kind, output_index, item_id.as_ref(), call_id.as_ref())?;
 
     ingest_output_item(
         acc,
@@ -743,8 +738,12 @@ async fn process_sse_frame(
             let item_id = parse_item_id_for_kind(item.get("id").and_then(Value::as_str), kind)?;
             let call_id = (kind == OutputItemKind::FunctionCall)
                 .then(|| item.get("call_id").and_then(Value::as_str))
-                .flatten();
-            let target_key = acc.resolve_item_key(kind, output_index, item_id.as_ref(), call_id)?;
+                .flatten()
+                .map(str::trim)
+                .filter(|raw| !raw.is_empty())
+                .and_then(|raw| ProviderCallId::new(raw).ok());
+            let target_key =
+                acc.resolve_item_key(kind, output_index, item_id.as_ref(), call_id.as_ref())?;
             if kind == OutputItemKind::Text
                 && guards.has_healer()
                 && guards.was_text_item_healed(target_key)
