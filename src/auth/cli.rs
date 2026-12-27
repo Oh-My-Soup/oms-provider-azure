@@ -132,8 +132,36 @@ impl AzureCliRunner for TokioAzureCliRunner {
     }
 }
 
+const SAFE_CLI_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "SYSTEMROOT",
+    "WINDIR",
+    "PATHEXT",
+    "COMSPEC",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "AZURE_CONFIG_DIR",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+];
+
+fn configure_cli_environment(cmd: &mut tokio::process::Command) {
+    cmd.env_clear();
+    for key in SAFE_CLI_ENV_VARS {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd.env("AZURE_CORE_COLLECT_TELEMETRY", "no");
+}
+
 fn spawn_direct_cli(program: &str, args: &[String]) -> Result<tokio::process::Child, AzureError> {
     let mut cmd = tokio::process::Command::new(program);
+    configure_cli_environment(&mut cmd);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -145,6 +173,7 @@ fn spawn_direct_cli(program: &str, args: &[String]) -> Result<tokio::process::Ch
         #[cfg(windows)]
         Err(err) if err.kind() == std::io::ErrorKind::NotFound && program == "az" => {
             let mut fallback = tokio::process::Command::new("az.cmd");
+            configure_cli_environment(&mut fallback);
             fallback
                 .args(args)
                 .stdin(Stdio::null())
