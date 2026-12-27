@@ -29,7 +29,6 @@ mod cli;
 mod entra;
 mod imds;
 mod secret;
-mod target;
 
 use std::{
     collections::BTreeMap,
